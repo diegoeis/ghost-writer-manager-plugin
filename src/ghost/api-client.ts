@@ -1,5 +1,5 @@
 import { App, requestUrl, RequestUrlResponse } from 'obsidian';
-import { GhostPost } from '../types';
+import { GhostPost, PostEmailOptions } from '../types';
 
 /**
  * Ghost Admin API Client
@@ -22,6 +22,7 @@ export class GhostAPIClient {
 	updateCredentials(ghostUrl: string, apiKey: string): void {
 		this.apiUrl = ghostUrl;
 		this.apiKey = apiKey;
+		this.newsletterSlug = null;
 	}
 
 	/**
@@ -230,11 +231,40 @@ export class GhostAPIClient {
 	}
 
 	/**
+	 * Slug of the site's first active newsletter (lowest sort_order), cached per client.
+	 */
+	private newsletterSlug: string | null = null;
+
+	async getDefaultNewsletterSlug(): Promise<string> {
+		if (this.newsletterSlug) return this.newsletterSlug;
+		const response = await this.makeRequest('/newsletters/?filter=status:active&limit=all');
+		if (response.status !== 200) {
+			throw new Error(`Failed to fetch newsletters: ${response.status} ${response.text}`);
+		}
+		const list = (response.json as { newsletters: Array<{ slug: string; sort_order: number }> }).newsletters;
+		if (!list.length) throw new Error('No active newsletter on this Ghost site');
+		list.sort((a, b) => a.sort_order - b.sort_order);
+		this.newsletterSlug = list[0].slug;
+		return this.newsletterSlug;
+	}
+
+	/**
+	 * Query string that makes Ghost email the post when it goes scheduled/published.
+	 * Sent on every save until the post is published, so a post the plugin schedules
+	 * always keeps site + email (Ghost sends the email only once).
+	 */
+	private emailQuery(email?: PostEmailOptions): string {
+		if (!email) return '';
+		return `?newsletter=${encodeURIComponent(email.newsletter)}&email_segment=${encodeURIComponent(email.segment)}`;
+	}
+
+	/**
 	 * Create a new post
 	 */
-	async createPost(post: Partial<GhostPost>): Promise<GhostPost> {
+	async createPost(post: Partial<GhostPost>, email?: PostEmailOptions): Promise<GhostPost> {
 		try {
-			const response = await this.makeRequest('/posts/', 'POST', { posts: [post] });
+			const sendsEmail = post.status === 'scheduled' || post.status === 'published';
+			const response = await this.makeRequest(`/posts/${sendsEmail ? this.emailQuery(email) : ''}`, 'POST', { posts: [post] });
 
 			if (response.status !== 201) {
 				throw new Error(`Failed to create post: ${response.status} ${response.text}`);
@@ -251,10 +281,13 @@ export class GhostAPIClient {
 	/**
 	 * Update an existing post
 	 */
-	async updatePost(postId: string, post: Partial<GhostPost>): Promise<GhostPost> {
+	async updatePost(postId: string, post: Partial<GhostPost>, email?: PostEmailOptions): Promise<GhostPost> {
 		try {
 			// First, get the current post to retrieve updated_at
 			let currentPost = await this.getPost(postId);
+			// A published post has had its one email chance already; never re-send.
+			const sendsEmail = currentPost.status !== 'published'
+				&& (post.status === 'scheduled' || post.status === 'published');
 
 			// Ghost rejects a direct published → scheduled transition with
 			// 422 "Your post is already published, please reload your page."
@@ -281,7 +314,8 @@ export class GhostAPIClient {
 			console.debug('[Ghost API] Custom excerpt value:', postWithVersion.custom_excerpt);
 			console.debug('[Ghost API] Full post data:', JSON.stringify(postWithVersion, null, 2).substring(0, 500));
 
-			const response = await this.makeRequest(`/posts/${postId}/`, 'PUT', { posts: [postWithVersion] });
+			const query = sendsEmail ? this.emailQuery(email) : '';
+			const response = await this.makeRequest(`/posts/${postId}/${query}`, 'PUT', { posts: [postWithVersion] });
 
 			if (response.status !== 200) {
 				throw new Error(`Failed to update post: ${response.status} ${response.text}`);

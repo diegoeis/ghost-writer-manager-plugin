@@ -12,6 +12,8 @@ export interface GhostMetadata {
 	excerpt: string;
 	feature_image: string;
 	prevent_sync: boolean;
+	/** Send the post by email when it is scheduled or published (default true; false = site only). */
+	email: boolean;
 	ghost_id?: string; // Ghost post ID if already synced
 	slug?: string; // Custom slug
 	ghost_url?: string; // Ghost editor URL for this post
@@ -150,6 +152,8 @@ export function parseGhostMetadata(
 	// deprecated fallback for notes created before the rename.
 	const preventSyncValue = get('prevent_sync') ?? get('no_sync');
 	const prevent_sync = parseBool(preventSyncValue);
+	const rawEmail = get('email');
+	const email = rawEmail === undefined || rawEmail === null || rawEmail === '' ? true : parseBool(rawEmail);
 
 	console.debug('[Ghost Parse] Featured value:', get('featured'), '=> parsed:', featured);
 	console.debug('[Ghost Parse] Published value:', get('published'), '=> parsed:', published);
@@ -181,6 +185,7 @@ export function parseGhostMetadata(
 		excerpt,
 		feature_image,
 		prevent_sync,
+		email,
 		ghost_id: get('id') ? String(get('id')) : undefined,
 		slug: get('slug') ? String(get('slug')) : undefined,
 		ghost_url: get('url') ? String(get('url')) : undefined

@@ -165,12 +165,17 @@ export class SyncEngine {
 				slug
 			});
 
+			// Scheduled/published posts go to site + email unless the note sets <prefix>email: false
+			const email = metadata.email && (status === 'scheduled' || status === 'published')
+				? { newsletter: await this.ghostClient.getDefaultNewsletterSlug(), segment: 'all' }
+				: undefined;
+
 			// Check if this is an update or create
 			let ghostPost: GhostPost;
 			if (metadata.ghost_id) {
 				// Update existing post
 				console.debug(`[Ghost Sync] Updating post ${metadata.ghost_id}`);
-				ghostPost = await this.ghostClient.updatePost(metadata.ghost_id, postData);
+				ghostPost = await this.ghostClient.updatePost(metadata.ghost_id, postData, email);
 				if (this.settings.showSyncNotifications) {
 					new Notice(`Updated in ghost: ${title}`);
 				}
@@ -192,7 +197,7 @@ export class SyncEngine {
 			} else {
 				// Create new post
 				console.debug('[Ghost Sync] Creating new post');
-				ghostPost = await this.ghostClient.createPost(postData);
+				ghostPost = await this.ghostClient.createPost(postData, email);
 				if (this.settings.showSyncNotifications) {
 					new Notice(`Created in ghost: ${title}`);
 				}

@@ -30,6 +30,14 @@ export const DEFAULT_SETTINGS: GhostWriterSettings = {
 };
 
 /**
+ * Email delivery for a post: Ghost newsletter slug and member segment.
+ */
+export interface PostEmailOptions {
+	newsletter: string;
+	segment: string;
+}
+
+/**
  * Ghost post status
  */
 export type GhostPostStatus = 'draft' | 'published' | 'scheduled';
