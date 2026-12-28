@@ -307,6 +307,9 @@ const DEV_MODE = true; // Set to false for production builds
 - [x] Ghost's status wins unless the note changed it
 - [x] Automatic syncs only update linked posts; delete asks before removing the post
 
+### ✅ Completed (v0.3.2)
+- [x] Ghost connection works on mobile (iOS and Android)
+
 ### 🚧 Future Features
 - [ ] Automatic sync of Ghost edits into the note (today you choose in the conflict modal)
 - [ ] Ghost pages support

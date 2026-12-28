@@ -6,7 +6,7 @@ This file provides guidance for AI agents working with the Ghost Writer Manager 
 
 **Ghost Writer Manager** is an Obsidian plugin that provides bidirectional synchronization between Obsidian vaults and Ghost CMS. It enables content creators to write in Obsidian and manage Ghost publications directly from their vault, with full editorial control via YAML frontmatter and an integrated editorial calendar.
 
-**Current Status**: v0.3.1 - Sync to Ghost with conflict detection (modal + pull from Ghost with backup), import/link from Ghost (Lexical → Markdown), editorial calendar. Automatic syncs only update linked posts; deleting a linked note asks first. Listed in the Obsidian community store.
+**Current Status**: v0.3.2 - Sync to Ghost with conflict detection (modal + pull from Ghost with backup), import/link from Ghost (Lexical → Markdown), editorial calendar. Automatic syncs only update linked posts; deleting a linked note asks first. Listed in the Obsidian community store.
 
 ## Quick Context
 
@@ -103,7 +103,7 @@ In `main.ts`, there's a `DEV_MODE` flag:
 ### Ghost API Constraints
 
 1. **Authentication**: Admin API Key format: `id:secret` (split on first colon only)
-2. **JWT Generation**: HMAC-SHA256 signature with proper header/payload structure
+2. **JWT Generation**: HMAC-SHA256 signature with proper header/payload structure (`src/ghost/jwt.ts`). Use web APIs only (Web Crypto, `TextEncoder`, Obsidian `arrayBufferToBase64`): no Node `Buffer` (the mobile app has no Node, 0.2.15–0.3.1 broke there) and no `atob`/`btoa` (the store scanner flags them)
 3. **API Endpoints**: Use Ghost Admin API v5 endpoints
 4. **Rate Limiting**: Respect Ghost API rate limits (implement backoff if needed)
 5. **Sync Timing**: Only sync posts created after plugin installation (v1 limitation)

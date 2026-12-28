@@ -5,6 +5,12 @@ All notable changes to the Ghost Writer Manager plugin will be documented in thi
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-28
+
+### Fixed
+- Mobile (iOS and Android): the Ghost connection failed because the Admin API token used Node's `Buffer`, which the mobile app does not have. The token now uses Web Crypto, `TextEncoder` and Obsidian's `arrayBufferToBase64`. It is the same token as before, byte for byte
+- The token is no longer written to the developer console
+
 ## [0.3.1] - 2026-12-28
 
 ### Changed

@@ -1,5 +1,6 @@
 import { App, requestUrl, RequestUrlResponse } from 'obsidian';
 import { GhostPost, PostEmailOptions } from '../types';
+import { createGhostAdminToken } from './jwt';
 
 /**
  * Ghost Admin API Client
@@ -33,104 +34,7 @@ export class GhostAPIClient {
 		if (!this.apiKey) {
 			throw new Error('Admin API key not configured');
 		}
-
-		const [id, secret] = this.apiKey.split(':');
-
-		if (!id || !secret) {
-			throw new Error('Invalid Admin API key format. Expected format: id:secret');
-		}
-
-		console.debug('[Ghost JWT] Generating token...');
-		console.debug('[Ghost JWT] ID length:', id.length);
-		console.debug('[Ghost JWT] Secret length:', secret.length);
-		console.debug('[Ghost JWT] Secret is hex?', /^[0-9a-f]+$/i.test(secret));
-
-		// Generate JWT token
-		// Header (order matters for some JWT implementations)
-		const header = {
-			alg: 'HS256',
-			kid: id,
-			typ: 'JWT'
-		};
-
-		// Payload
-		const payload = {
-			iat: Math.floor(Date.now() / 1000),
-			exp: Math.floor(Date.now() / 1000) + (5 * 60), // 5 minutes
-			aud: '/admin/'
-		};
-
-		console.debug('[Ghost JWT] Payload:', payload);
-
-		// Encode header and payload
-		const encodedHeader = this.base64UrlEncode(JSON.stringify(header));
-		const encodedPayload = this.base64UrlEncode(JSON.stringify(payload));
-
-		console.debug('[Ghost JWT] Encoded header:', encodedHeader);
-		console.debug('[Ghost JWT] Encoded payload:', encodedPayload);
-
-		// Create signature
-		const unsignedToken = `${encodedHeader}.${encodedPayload}`;
-		const signature = await this.createSignature(unsignedToken, secret);
-
-		console.debug('[Ghost JWT] Signature:', signature);
-
-		const token = `${unsignedToken}.${signature}`;
-		console.debug('[Ghost JWT] Final token length:', token.length);
-
-		return token;
-	}
-
-	/**
-	 * Base64 URL encode
-	 */
-	private base64UrlEncode(str: string): string {
-		const base64 = Buffer.from(str, 'utf8').toString('base64');
-		return base64
-			.replace(/\+/g, '-')
-			.replace(/\//g, '_')
-			.replace(/=/g, '');
-	}
-
-	/**
-	 * Convert hex string to buffer
-	 */
-	private hexToBuffer(hex: string): Uint8Array {
-		const bytes = new Uint8Array(hex.length / 2);
-		for (let i = 0; i < hex.length; i += 2) {
-			bytes[i / 2] = parseInt(hex.substring(i, i + 2), 16);
-		}
-		return bytes;
-	}
-
-	/**
-	 * Create HMAC SHA256 signature
-	 */
-	private async createSignature(data: string, secret: string): Promise<string> {
-		const encoder = new TextEncoder();
-
-		// Ghost Admin API secret is in hex format, need to convert to buffer
-		const keyData = this.hexToBuffer(secret);
-		const messageData = encoder.encode(data);
-
-		// Import key - buffer coercion needed for TypeScript compatibility
-		const key = await crypto.subtle.importKey(
-			'raw',
-			keyData.buffer as ArrayBuffer,
-			{ name: 'HMAC', hash: 'SHA-256' },
-			false,
-			['sign']
-		);
-
-		// Sign
-		const signature = await crypto.subtle.sign('HMAC', key, messageData);
-
-		// Convert to base64url
-		const base64 = Buffer.from(signature).toString('base64');
-		return base64
-			.replace(/\+/g, '-')
-			.replace(/\//g, '_')
-			.replace(/=/g, '');
+		return createGhostAdminToken(this.apiKey);
 	}
 
 	/**
