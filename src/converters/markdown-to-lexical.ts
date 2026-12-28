@@ -84,25 +84,11 @@ export function markdownToLexical(markdown: string): string {
 			continue;
 		}
 
-		// Unordered list
-		if (line.match(/^[*\-+]\s+/)) {
-			const listItems: string[] = [];
-			while (i < lines.length && lines[i].match(/^[*\-+]\s+/)) {
-				listItems.push(lines[i].replace(/^[*\-+]\s+/, ''));
-				i++;
-			}
-			nodes.push(createUnorderedList(listItems));
-			continue;
-		}
-
-		// Ordered list
-		if (line.match(/^\d+\.\s+/)) {
-			const listItems: string[] = [];
-			while (i < lines.length && lines[i].match(/^\d+\.\s+/)) {
-				listItems.push(lines[i].replace(/^\d+\.\s+/, ''));
-				i++;
-			}
-			nodes.push(createOrderedList(listItems));
+		// List (bullet or numbered, with nested sub-lists and continuation lines)
+		if (isTopLevelListItem(line)) {
+			const parsed = parseList(lines, i);
+			nodes.push(...buildLists(parsed.items, 0));
+			i = parsed.next;
 			continue;
 		}
 
@@ -194,66 +180,192 @@ function createParagraph(text: string): LexicalNode {
 }
 
 /**
- * Create an unordered list node
+ * A list item parsed from Markdown, before it becomes Lexical nodes.
+ * `lines` holds the item text: the first line, then each indented
+ * continuation line. An empty entry marks a blank line between them.
  */
-function createUnorderedList(items: string[]): LexicalNode {
-	return {
-		type: 'list',
-		listType: 'bullet',
-		tag: 'ul',
-		version: 1,
-		children: items.map(item => ({
-			type: 'listitem',
-			version: 1,
-			value: 1,
-			children: [{
-				type: 'paragraph',
-				version: 1,
-				children: parseInlineFormatting(item),
-				direction: 'ltr',
-				format: '',
-				indent: 0
-			}],
-			direction: 'ltr',
-			format: '',
-			indent: 0
-		})),
-		direction: 'ltr',
-		format: '',
-		indent: 0
-	};
+interface MarkdownListItem {
+	indent: number;
+	ordered: boolean;
+	number: number;
+	lines: string[];
+	children: MarkdownListItem[];
+}
+
+// `- item`, `* item`, `+ item`, `1. item`, `1) item`, at any indentation
+const LIST_ITEM_PATTERN = /^([ \t]*)([*+-]|\d{1,9}[.)])[ \t]+(.*)$/;
+
+/**
+ * Indentation width in columns. A tab advances to the next multiple of 4,
+ * as in CommonMark, so tabs and 4 spaces nest the same way.
+ */
+function indentWidth(whitespace: string): number {
+	let width = 0;
+	for (const char of whitespace) {
+		width = char === '\t' ? width + 4 - (width % 4) : width + 1;
+	}
+	return width;
+}
+
+function leadingWhitespace(line: string): string {
+	return line.match(/^[ \t]*/)?.[0] ?? '';
 }
 
 /**
- * Create an ordered list node
+ * A list starts only at the left margin (up to 3 spaces, as in CommonMark);
+ * deeper indentation is a sub-list and is handled inside parseList.
  */
-function createOrderedList(items: string[]): LexicalNode {
-	return {
-		type: 'list',
-		listType: 'number',
-		tag: 'ol',
-		start: 1,
-		version: 1,
-		children: items.map((item, index) => ({
-			type: 'listitem',
-			version: 1,
-			value: index + 1,
-			children: [{
-				type: 'paragraph',
+function isTopLevelListItem(line: string): boolean {
+	const match = line.match(LIST_ITEM_PATTERN);
+	return match !== null && indentWidth(match[1]) <= 3;
+}
+
+/**
+ * Lines that start a new block end a list item instead of continuing it.
+ */
+function isBlockStart(line: string): boolean {
+	const trimmed = line.trim();
+	return /^#{1,6}\s/.test(trimmed)
+		|| trimmed.startsWith('>')
+		|| trimmed.startsWith('```')
+		|| trimmed === '--members-only--'
+		|| /^!\[[^\]]*\]\([^)]+\)$/.test(trimmed)
+		|| /^(\*{3,}|-{3,}|_{3,})$/.test(trimmed);
+}
+
+/**
+ * Parse a list block that starts at lines[start].
+ *
+ * Nesting follows indentation: an item indented deeper than the item above
+ * becomes its child, so 2 spaces, 4 spaces and tabs all produce sub-lists.
+ * An indented non-item line continues the current item as a new line
+ * (after a blank line, with an empty line before it).
+ * A line at the left margin ends the list, so a paragraph written right
+ * below a list stays a paragraph.
+ */
+function parseList(lines: string[], start: number): { items: MarkdownListItem[]; next: number } {
+	const root: MarkdownListItem = { indent: -1, ordered: false, number: 0, lines: [], children: [] };
+	const stack: MarkdownListItem[] = [root];
+	let afterBlank = false;
+	let i = start;
+
+	while (i < lines.length) {
+		const line = lines[i];
+
+		if (line.trim() === '') {
+			afterBlank = true;
+			i++;
+			continue;
+		}
+
+		const match = line.match(LIST_ITEM_PATTERN);
+		if (match) {
+			const indent = indentWidth(match[1]);
+			while (stack.length > 1 && stack[stack.length - 1].indent >= indent) {
+				stack.pop();
+			}
+			const marker = match[2];
+			const ordered = /^\d/.test(marker);
+			const item: MarkdownListItem = {
+				indent,
+				ordered,
+				number: ordered ? parseInt(marker, 10) : 1,
+				lines: [match[3].trim()],
+				children: []
+			};
+			stack[stack.length - 1].children.push(item);
+			stack.push(item);
+			afterBlank = false;
+			i++;
+			continue;
+		}
+
+		const current = stack[stack.length - 1];
+		const indented = indentWidth(leadingWhitespace(line)) >= 2;
+
+		if (!indented || isBlockStart(line)) break;
+		if (afterBlank) current.lines.push('');
+		current.lines.push(line.trim());
+		afterBlank = false;
+		i++;
+	}
+
+	return { items: root.children, next: i };
+}
+
+/**
+ * Inline content of a list item: its lines separated by line breaks, as
+ * Obsidian shows them (Ghost list items hold inline nodes, not paragraphs).
+ */
+function listItemContent(lines: string[]): LexicalNode[] {
+	const content: LexicalNode[] = [];
+	lines.forEach((line, index) => {
+		if (index > 0) content.push({ type: 'linebreak', version: 1 });
+		if (line !== '') content.push(...parseInlineFormatting(line));
+	});
+	return content;
+}
+
+/**
+ * Build Lexical list nodes in the shape Ghost's editor (Koenig) stores:
+ * a sub-list sits in its own list item right after its parent item, and
+ * nested items carry `indent` = depth. Ghost renders this as
+ * `<li>parent<ul><li>child</li></ul></li>`.
+ * Consecutive items of a different type (bullet vs numbered) start a new list.
+ */
+function buildLists(items: MarkdownListItem[], depth: number): LexicalNode[] {
+	const lists: LexicalNode[] = [];
+	let run: MarkdownListItem[] = [];
+
+	const flush = () => {
+		if (run.length === 0) return;
+		const ordered = run[0].ordered;
+		const start = ordered ? run[0].number : 1;
+		const children: LexicalNode[] = [];
+		let value = start;
+		for (const item of run) {
+			children.push({
+				type: 'listitem',
 				version: 1,
-				children: parseInlineFormatting(item),
+				value,
+				children: listItemContent(item.lines),
 				direction: 'ltr',
 				format: '',
-				indent: 0
-			}],
+				indent: depth
+			});
+			value++;
+			for (const subList of buildLists(item.children, depth + 1)) {
+				children.push({
+					type: 'listitem',
+					version: 1,
+					value,
+					children: [subList],
+					direction: 'ltr',
+					format: '',
+					indent: depth
+				});
+			}
+		}
+		lists.push({
+			type: 'list',
+			listType: ordered ? 'number' : 'bullet',
+			tag: ordered ? 'ol' : 'ul',
+			start,
+			version: 1,
+			children,
 			direction: 'ltr',
 			format: '',
 			indent: 0
-		})),
-		direction: 'ltr',
-		format: '',
-		indent: 0
+		});
+		run = [];
 	};
+
+	for (const item of items) {
+		if (run.length > 0 && run[0].ordered !== item.ordered) flush();
+		run.push(item);
+	}
+	flush();
+	return lists;
 }
 
 /**
