@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Sync no longer moves a published or scheduled post back to draft when the note is stale (`g_published: false`, for example after publishing with Ghost's button). The sync keeps Ghost's status and writes it back to the note. Changing `g_published` from `true` to `false` still unpublishes (#2)
+
 ## [0.2.16] - 2026-12-27
 
 ### Fixed

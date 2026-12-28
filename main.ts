@@ -38,6 +38,8 @@ export default class GhostWriterManagerPlugin extends Plugin {
 
 		// Initialize sync engine
 		this.syncEngine = new SyncEngine(this.app, this.settings, this.ghostClient);
+		// Sync state lives in data.json; save it without restarting the periodic sync
+		this.syncEngine.persistState = () => this.saveData(this.settings);
 
 		// Connect sync engine to status bar
 		this.syncEngine.onStatusChange = (status, message) => {
@@ -355,6 +357,8 @@ export default class GhostWriterManagerPlugin extends Plugin {
 	async loadSettings() {
 		const savedData = await this.loadData() as Partial<GhostWriterSettings> | null;
 		this.settings = Object.assign({}, DEFAULT_SETTINGS, savedData);
+		// Own copy: never mutate the shared DEFAULT_SETTINGS object
+		this.settings.syncState = { ...(savedData?.syncState ?? {}) };
 	}
 
 	async saveSettings() {

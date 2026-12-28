@@ -1,9 +1,34 @@
 import { App, TFile, Notice } from 'obsidian';
 import { GhostAPIClient } from '../ghost/api-client';
-import { GhostWriterSettings, GhostPost } from '../types';
-import { parseGhostMetadata, extractContent, updateFrontmatterWithGhostId, updateFrontmatterWithGhostUrl } from '../frontmatter-parser';
+import { GhostWriterSettings, GhostPost, GhostPostStatus } from '../types';
+import { parseGhostMetadata, extractContent, updateFrontmatterWithGhostId, updateFrontmatterWithGhostUrl, upsertFrontmatterKeys } from '../frontmatter-parser';
 import { extractTitle, generateSlug, normalizePaywallMarker } from '../converters/markdown-to-html';
 import { markdownToLexical } from '../converters/markdown-to-lexical';
+
+const isLive = (status: GhostPostStatus | undefined): boolean => status === 'published' || status === 'scheduled';
+
+/**
+ * Status to send to Ghost.
+ *
+ * The note's `published` field asks for draft, but Ghost has the post
+ * published or scheduled. Two cases:
+ * - The last sync left the post live, so the note said published then and
+ *   the user changed it since: a deliberate unpublish. Send draft.
+ * - Otherwise the post went live outside the plugin (for example with
+ *   Ghost's publish button) and the note is stale: keep Ghost's status
+ *   (`status: undefined` = do not send it) and `keptGhostStatus` tells the
+ *   caller to write Ghost's status back to the note.
+ */
+export function resolveStatus(
+	requested: GhostPostStatus,
+	ghostStatus: GhostPostStatus | undefined,
+	lastSyncedStatus: GhostPostStatus | undefined
+): { status: GhostPostStatus | undefined; keptGhostStatus: boolean } {
+	if (requested === 'draft' && isLive(ghostStatus) && !isLive(lastSyncedStatus)) {
+		return { status: undefined, keptGhostStatus: true };
+	}
+	return { status: requested, keptGhostStatus: false };
+}
 
 /**
  * Sync Engine - Handles synchronization from Obsidian to Ghost
@@ -13,6 +38,8 @@ export class SyncEngine {
 	private settings: GhostWriterSettings;
 	private ghostClient: GhostAPIClient;
 	public onStatusChange?: (status: 'idle' | 'syncing' | 'success' | 'error', message?: string) => void;
+	/** Saves the plugin data (sync state included). */
+	public persistState?: () => Promise<void>;
 
 	constructor(app: App, settings: GhostWriterSettings, ghostClient: GhostAPIClient) {
 		this.app = app;
@@ -90,7 +117,8 @@ export class SyncEngine {
 			//   g_published: true, g_published_at in future → schedule (send published_at)
 			//   g_published: true, g_published_at in past   → publish now (do NOT send
 			//       published_at — let Ghost keep its real publication timestamp)
-			let status: 'draft' | 'published' | 'scheduled' = 'draft';
+			// The sync never drops a live post to draft by itself: see resolveStatus().
+			let status: GhostPostStatus = 'draft';
 			let publishedAt: string | undefined;
 
 			if (metadata.published) {
@@ -120,17 +148,27 @@ export class SyncEngine {
 				console.debug('[Ghost Sync] Keeping post as draft (g_published: false)');
 			}
 
-			console.debug('[Ghost Sync] Final status:', status);
+			// For an existing post, read Ghost's current state before deciding what to send
+			const currentPost = metadata.ghost_id ? await this.ghostClient.getPost(metadata.ghost_id) : undefined;
+			const resolved = resolveStatus(status, currentPost?.status, metadata.ghost_id ? this.settings.syncState[metadata.ghost_id]?.status : undefined);
+			if (resolved.keptGhostStatus) {
+				console.debug(`[Ghost Sync] Post is ${currentPost?.status} in Ghost and the note is stale; keeping Ghost's status`);
+				publishedAt = undefined;
+			}
+
+			console.debug('[Ghost Sync] Final status:', resolved.status ?? `${currentPost?.status} (kept)`);
 
 			// Prepare Ghost post data
 			const postData: Record<string, unknown> = {
 				title,
 				lexical,
-				status,
 				visibility: metadata.post_access,
 				featured: metadata.featured,
 				slug
 			};
+			if (resolved.status) {
+				postData.status = resolved.status;
+			}
 
 			// Add published_at only when scheduling (future date).
 			// Never sent for already-published posts to avoid overwriting Ghost's
@@ -166,7 +204,7 @@ export class SyncEngine {
 			});
 
 			// Scheduled/published posts go to site + email unless the note sets <prefix>email: false
-			const email = metadata.email && (status === 'scheduled' || status === 'published')
+			const email = metadata.email && isLive(resolved.status)
 				? { newsletter: await this.ghostClient.getDefaultNewsletterSlug(), segment: 'all' }
 				: undefined;
 
@@ -175,7 +213,7 @@ export class SyncEngine {
 			if (metadata.ghost_id) {
 				// Update existing post
 				console.debug(`[Ghost Sync] Updating post ${metadata.ghost_id}`);
-				ghostPost = await this.ghostClient.updatePost(metadata.ghost_id, postData, email);
+				ghostPost = await this.ghostClient.updatePost(metadata.ghost_id, postData, email, currentPost);
 				if (this.settings.showSyncNotifications) {
 					new Notice(`Updated in ghost: ${title}`);
 				}
@@ -187,12 +225,22 @@ export class SyncEngine {
 					lexicalLength: ghostPost.lexical?.length || 0
 				});
 
+				// Write back to the note what changed on the Ghost side
+				const prefix = this.settings.yamlPrefix;
+				const updates: Record<string, string> = {};
 				if (!metadata.ghost_url) {
 					const baseUrl = this.settings.ghostUrl.replace(/\/$/, '');
-					const ghostEditorUrl = `${baseUrl}/ghost/#/editor/post/${metadata.ghost_id}`;
-					const updatedContent = updateFrontmatterWithGhostUrl(content, ghostEditorUrl, this.settings.yamlPrefix);
-					await this.app.vault.modify(file, updatedContent);
-					console.debug('[Ghost Sync] Frontmatter updated with Ghost editor URL');
+					updates[`${prefix}url`] = `${baseUrl}/ghost/#/editor/post/${metadata.ghost_id}`;
+				}
+				if (resolved.keptGhostStatus) {
+					// The note now says what Ghost has: published (or scheduled, with its date)
+					updates[`${prefix}published`] = 'true';
+					updates[`${prefix}published_at`] = `"${ghostPost.published_at ?? ''}"`;
+					new Notice(`"${title}" is ${ghostPost.status} in ghost. Kept it ${ghostPost.status} and updated the note.`);
+				}
+				if (Object.keys(updates).length > 0) {
+					await this.app.vault.process(file, current => upsertFrontmatterKeys(current, updates));
+					console.debug('[Ghost Sync] Frontmatter updated from Ghost:', Object.keys(updates));
 				}
 			} else {
 				// Create new post
@@ -225,8 +273,10 @@ export class SyncEngine {
 				}, 3000); // Wait 3 seconds (longer than debounce timeout)
 			}
 
-			// Update last sync time
+			// Update last sync time and what the plugin now knows about the post
 			this.settings.lastSync = Date.now();
+			this.settings.syncState[ghostPost.id] = { status: ghostPost.status };
+			await this.persistState?.();
 
 			this.onStatusChange?.('success', `Synced: ${title}`);
 			return true;
@@ -298,6 +348,8 @@ export class SyncEngine {
 		if (!postId) return;
 
 		await this.ghostClient.deletePost(postId);
+		delete this.settings.syncState[postId];
+		await this.persistState?.();
 		new Notice(`Post deletado no Ghost: "${file.basename}"`);
 	}
 

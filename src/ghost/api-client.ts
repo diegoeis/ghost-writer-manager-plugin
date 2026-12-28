@@ -279,12 +279,13 @@ export class GhostAPIClient {
 	}
 
 	/**
-	 * Update an existing post
+	 * Update an existing post.
+	 * Pass `current` when the caller already fetched the post, to skip a second request.
 	 */
-	async updatePost(postId: string, post: Partial<GhostPost>, email?: PostEmailOptions): Promise<GhostPost> {
+	async updatePost(postId: string, post: Partial<GhostPost>, email?: PostEmailOptions, current?: GhostPost): Promise<GhostPost> {
 		try {
 			// First, get the current post to retrieve updated_at
-			let currentPost = await this.getPost(postId);
+			let currentPost = current ?? await this.getPost(postId);
 			// A published post has had its one email chance already; never re-send.
 			const sendsEmail = currentPost.status !== 'published'
 				&& (post.status === 'scheduled' || post.status === 'published');

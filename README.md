@@ -166,6 +166,9 @@ Control when posts are published:
 - **Publish now**: `g_published: true` + `g_published_at: ""`
 - **Schedule**: `g_published: true` + `g_published_at: "2026-12-25T10:00:00.000Z"` (future date)
 - **Backdate**: `g_published: true` + `g_published_at: "2020-01-01T10:00:00.000Z"` (past date)
+- **Unpublish**: change `g_published` from `true` to `false` and sync. The post goes back to draft.
+
+The sync never moves a published or scheduled post back to draft by itself. If the post is published or scheduled in Ghost (for example, you used Ghost's publish button) and the note still says `g_published: false`, the sync keeps Ghost's status and updates the note to `g_published: true` with Ghost's date. To unpublish, the note must say `g_published: true` at one sync and `false` at a later sync.
 
 ## Development
 

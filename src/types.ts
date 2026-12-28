@@ -12,6 +12,18 @@ export interface GhostWriterSettings {
 	showSyncNotifications: boolean;
 	schedulingIntervalDays: number; // days between scheduled publications
 	defaultPublishTime: string; // HH:MM (UTC) for scheduled posts
+	/** What the plugin last saw in Ghost for each post it synced, keyed by Ghost post id. */
+	syncState: Record<string, PostSyncState>;
+}
+
+/**
+ * State of a post right after the plugin's last sync of it.
+ * Stored in data.json (not in the note) so it never shows in the note and
+ * survives note renames and moves.
+ */
+export interface PostSyncState {
+	/** Ghost status after the last sync. A drop to draft is deliberate only if this was published/scheduled. */
+	status: GhostPostStatus;
 }
 
 /**
@@ -27,6 +39,7 @@ export const DEFAULT_SETTINGS: GhostWriterSettings = {
 	showSyncNotifications: true,
 	schedulingIntervalDays: 7,
 	defaultPublishTime: '09:00',
+	syncState: {},
 };
 
 /**
