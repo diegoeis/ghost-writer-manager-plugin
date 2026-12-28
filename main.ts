@@ -7,6 +7,7 @@ import { CalendarView, CALENDAR_VIEW_TYPE } from './src/views/calendar-view';
 import { ImportFromGhostModal } from './src/modals/import-from-ghost-modal';
 import { LinkToGhostModal } from './src/modals/link-to-ghost-modal';
 import { SyncConflictModal } from './src/modals/sync-conflict-modal';
+import { DeletePostModal } from './src/modals/delete-post-modal';
 import { updateFrontmatterWithGhostUrl, updateFrontmatterWithGhostId, upsertGhostMetadata, splitFrontmatter, joinFrontmatter, upsertFrontmatterKeys, ghostPostFields } from './src/frontmatter-parser';
 import { ghostPostToMarkdown } from './src/converters/lexical-to-markdown';
 import { paywallDecorationPlugin, paywallDeduplicateExtension } from './src/editor/paywall-decoration';
@@ -14,7 +15,7 @@ import { syncFolderPath, isInSyncFolder, pathInSyncFolder } from './src/sync/syn
 
 // ⚠️ IMPORTANT: Set to false before production build/release
 // Development mode flag - enables auto-sync on file changes (2s debounce)
-// Production mode - only syncs according to configured interval
+// Production mode - no sync on save; the periodic sync and the commands run the sync
 const DEV_MODE = false;
 
 export default class GhostWriterManagerPlugin extends Plugin {
@@ -24,6 +25,9 @@ export default class GhostWriterManagerPlugin extends Plugin {
 	private syncDebounced?: (file: TFile) => void;
 	private statusBarItem: HTMLElement;
 	private periodicSyncInterval: number;
+	/** Linked notes deleted in the last moments, waiting for the delete confirmation. */
+	private pendingDeletes: Array<{ postId: string; name: string }> = [];
+	private confirmDeletesDebounced?: () => void;
 
 	async onload() {
 		await this.loadSettings();
@@ -73,22 +77,21 @@ export default class GhostWriterManagerPlugin extends Plugin {
 			);
 		}
 
-		// Watch for file deletions — delete corresponding Ghost post if note has ghost_id
+		// Watch for note deletions: ask before deleting the Ghost post of a linked note.
+		// The metadata cache event carries the deleted note's last frontmatter;
+		// the vault 'delete' event fires after the cache has already forgotten it.
 		this.registerEvent(
-			this.app.vault.on('delete', (file) => {
+			this.app.metadataCache.on('deleted', (file, prevCache) => {
 				if (!(file instanceof TFile)) return;
 				if (!isInSyncFolder(file.path, syncFolderPath(this.settings.syncFolder))) return;
 				if (file.extension !== 'md') return;
-
-				void (async () => {
-					try {
-						await this.syncEngine.deletePostForFile(file);
-					} catch (error) {
-						new Notice(`Erro ao deletar post no Ghost: ${(error as Error).message}`);
-					}
-				})();
+				const postId = this.syncEngine.linkedPostId(prevCache?.frontmatter);
+				if (!postId) return;
+				this.pendingDeletes.push({ postId, name: file.basename });
+				this.confirmDeletesDebounced?.();
 			})
 		);
+		this.confirmDeletesDebounced = debounce(() => { void this.confirmPendingDeletes(); }, 500, true);
 
 		// Add status bar item
 		this.statusBarItem = this.addStatusBarItem();
@@ -119,6 +122,15 @@ export default class GhostWriterManagerPlugin extends Plugin {
 			id: 'open-editorial-calendar',
 			name: 'Open editorial calendar',
 			callback: () => { void this.activateCalendarView(); }
+		});
+
+		// Sync every linked note in the sync folder (updates only: creates, publishes and emails nothing)
+		this.addCommand({
+			id: 'sync-ghost-posts',
+			name: 'Sync with ghost',
+			callback: async () => {
+				await this.syncWithGhost();
+			}
 		});
 
 		// Add command to test connection
@@ -290,6 +302,32 @@ export default class GhostWriterManagerPlugin extends Plugin {
 				return false;
 			}
 		});
+	}
+
+	/**
+	 * Ask whether to delete the Ghost post of a deleted note. Keep is the default.
+	 * When several linked notes go at once (folder or batch delete), or the app is
+	 * not visible, no modal can ask about each one: all the posts are kept.
+	 */
+	private async confirmPendingDeletes(): Promise<void> {
+		const batch = this.pendingDeletes.splice(0);
+		if (batch.length === 0) return;
+		if (batch.length > 1 || activeDocument.visibilityState !== 'visible') {
+			console.debug('[Ghost] Notes deleted without confirmation; kept their Ghost posts:', batch.map(b => b.name));
+			new Notice(`Kept ${batch.length} ghost post(s) of the deleted note(s). Delete them in ghost if you want them gone.`, 10000);
+			return;
+		}
+		const { postId, name } = batch[0];
+		const confirmed = await new DeletePostModal(this.app, name).confirm();
+		if (!confirmed) {
+			console.debug(`[Ghost] Kept Ghost post ${postId} of deleted note ${name}`);
+			return;
+		}
+		try {
+			await this.syncEngine.deletePost(postId, name);
+		} catch (error) {
+			new Notice(`Failed to delete the ghost post: ${(error as Error).message}`);
+		}
 	}
 
 	async activateCalendarView(): Promise<void> {
@@ -624,7 +662,7 @@ export default class GhostWriterManagerPlugin extends Plugin {
 				const movedFile = await this.ensureInSyncFolder(file);
 
 				// Sync the note to Ghost (overwrites Ghost post): the user already chose Obsidian as the source
-				await this.syncEngine.syncFileToGhost(movedFile, { onConflict: () => Promise.resolve('overwrite-ghost') });
+				await this.syncEngine.syncFileToGhost(movedFile, { interactive: true, onConflict: () => Promise.resolve('overwrite-ghost') });
 
 				new Notice(`Linked and synced note to Ghost: "${file.basename}"`);
 			}
@@ -717,6 +755,7 @@ export default class GhostWriterManagerPlugin extends Plugin {
 		// Run sync with user feedback. If the post changed in Ghost, ask which version wins.
 		new Notice(`Syncing "${targetFile.basename}"…`);
 		const outcome = await this.syncEngine.syncFile(targetFile, {
+			interactive: true,
 			onConflict: ({ title, hasHistory }) => new SyncConflictModal(this.app, title, hasHistory).choose()
 		});
 
@@ -1008,7 +1047,7 @@ class GhostWriterSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName('Sync interval')
-			.setDesc('How often to check for changes (in minutes)')
+			.setDesc('How often, in minutes, the periodic sync updates the posts your notes are linked to. It never creates, publishes or emails a post.')
 			.addText(text => text
 				.setPlaceholder('15')
 				.setValue(String(this.plugin.settings.syncInterval))

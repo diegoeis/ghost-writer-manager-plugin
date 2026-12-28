@@ -4,10 +4,12 @@ import { GhostPost, GhostPostAccess } from './types';
  * Ghost metadata extracted from frontmatter
  */
 export interface GhostMetadata {
-	post_access: GhostPostAccess;
+	/** undefined when the note has no valid value (a new post then defaults to paid). */
+	post_access?: GhostPostAccess;
 	published: boolean;
 	published_at?: string; // ISO date string for scheduling
-	featured: boolean;
+	/** undefined when the field is missing or empty in the note. */
+	featured?: boolean;
 	tags: string[];
 	excerpt: string;
 	feature_image: string;
@@ -127,9 +129,9 @@ export function parseGhostMetadata(
 
 	// Parse post_access (visibility)
 	const rawPostAccess = get('post_access');
-	let post_access: GhostPostAccess = 'paid'; // Default: paid-members only
+	let post_access: GhostPostAccess | undefined;
 	if (rawPostAccess === 'public' || rawPostAccess === 'members' || rawPostAccess === 'paid') {
-		post_access = rawPostAccess as GhostPostAccess;
+		post_access = rawPostAccess;
 	}
 
 	// Parse tags
@@ -146,7 +148,8 @@ export function parseGhostMetadata(
 		return Boolean(value);
 	};
 
-	const featured = parseBool(get('featured'));
+	const rawFeatured = get('featured');
+	const featured = rawFeatured === undefined || rawFeatured === null || rawFeatured === '' ? undefined : parseBool(rawFeatured);
 	const published = parseBool(get('published'));
 	// `prevent_sync` is the current property name; `no_sync` is kept as a
 	// deprecated fallback for notes created before the rename.

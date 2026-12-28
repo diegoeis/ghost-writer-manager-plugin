@@ -1,7 +1,7 @@
 import { App, TFile, Notice, normalizePath } from 'obsidian';
 import { GhostAPIClient } from '../ghost/api-client';
 import { GhostWriterSettings, GhostPost, GhostPostStatus, PostSyncState } from '../types';
-import { parseGhostMetadata, extractContent, updateFrontmatterWithGhostId, updateFrontmatterWithGhostUrl, upsertFrontmatterKeys, upsertGhostMetadata, ghostPostFields, splitFrontmatter, joinFrontmatter } from '../frontmatter-parser';
+import { GhostMetadata, parseGhostMetadata, extractContent, updateFrontmatterWithGhostId, updateFrontmatterWithGhostUrl, upsertFrontmatterKeys, upsertGhostMetadata, ghostPostFields, splitFrontmatter, joinFrontmatter } from '../frontmatter-parser';
 import { extractTitle, generateSlug, normalizePaywallMarker } from '../converters/markdown-to-html';
 import { markdownToLexical } from '../converters/markdown-to-lexical';
 import { ghostPostToMarkdown } from '../converters/lexical-to-markdown';
@@ -25,6 +25,15 @@ export interface SyncOptions {
 	 * syncs pass it; without it (automatic syncs) the note is skipped.
 	 */
 	onConflict?: (conflict: SyncConflict) => Promise<ConflictChoice>;
+	/**
+	 * The user asked to sync this one note ("Sync current note to ghost",
+	 * "Link note to ghost post"). Only then can the sync create a post,
+	 * publish or schedule it, and send the email.
+	 * Without it (periodic sync, "Sync with ghost", sync on save) the sync
+	 * only updates posts the note is already linked to (it has an id) and
+	 * never changes their status to published or scheduled.
+	 */
+	interactive?: boolean;
 }
 
 /**
@@ -32,10 +41,11 @@ export interface SyncOptions {
  * - pulled: note replaced with the Ghost version
  * - cancelled: user cancelled the conflict modal
  * - conflict: post changed in Ghost, automatic sync skipped the note
+ * - unlinked: the note has no Ghost post yet; only an interactive sync creates one
  * - skipped: not a Ghost note, or prevent_sync
  * - failed: error
  */
-export type SyncOutcome = 'synced' | 'pulled' | 'cancelled' | 'conflict' | 'skipped' | 'failed';
+export type SyncOutcome = 'synced' | 'pulled' | 'cancelled' | 'conflict' | 'unlinked' | 'skipped' | 'failed';
 
 /**
  * True when the post content in Ghost changed since the plugin's last sync,
@@ -100,6 +110,54 @@ export function resolveStatus(
 }
 
 /**
+ * Status to put in the request, from the status resolveStatus() chose.
+ * - The same status Ghost already has: not sent by a non-interactive sync
+ *   (nothing changes, and no email can go out).
+ * - A change to published or scheduled: only an interactive sync sends it.
+ *   A non-interactive sync keeps Ghost's status (`blockedPromotion`).
+ * - A change to draft (the user unpublished in the note): sent.
+ */
+export function statusToSend(
+	resolved: GhostPostStatus | undefined,
+	ghostStatus: GhostPostStatus | undefined,
+	interactive: boolean
+): { status: GhostPostStatus | undefined; blockedPromotion: boolean } {
+	if (resolved === undefined || interactive) return { status: resolved, blockedPromotion: false };
+	if (resolved === ghostStatus) return { status: undefined, blockedPromotion: false };
+	if (isLive(resolved)) return { status: undefined, blockedPromotion: true };
+	return { status: resolved, blockedPromotion: false };
+}
+
+/**
+ * Schedule date to send: only when it differs from the date Ghost has.
+ */
+export function scheduleDateToSend(publishedAt: string | undefined, ghostPublishedAt: string | null | undefined): string | undefined {
+	if (!publishedAt) return undefined;
+	if (ghostPublishedAt && new Date(ghostPublishedAt).getTime() === new Date(publishedAt).getTime()) return undefined;
+	return publishedAt;
+}
+
+/**
+ * Post fields that come from the note's properties.
+ * An empty or missing property is not sent, so it never clears or changes
+ * the value in Ghost. A value set in the note is sent.
+ * A new post (`isNew`) gets the defaults: paid access and a slug from the title.
+ */
+export function notePostFields(metadata: GhostMetadata, title: string, isNew: boolean): Record<string, unknown> {
+	const fields: Record<string, unknown> = {};
+	const visibility = metadata.post_access ?? (isNew ? 'paid' : undefined);
+	if (visibility) fields.visibility = visibility;
+	if (metadata.featured !== undefined) fields.featured = metadata.featured;
+	const slug = metadata.slug || (isNew ? generateSlug(title) : undefined);
+	if (slug) fields.slug = slug;
+	// Ghost's `excerpt` is read-only; the writable "Excerpt" field is `custom_excerpt`.
+	if (metadata.excerpt) fields.custom_excerpt = metadata.excerpt;
+	if (metadata.feature_image) fields.feature_image = metadata.feature_image;
+	if (metadata.tags.length > 0) fields.tags = metadata.tags.map(name => ({ name }));
+	return fields;
+}
+
+/**
  * Sync Engine - Handles synchronization from Obsidian to Ghost
  */
 export class SyncEngine {
@@ -127,6 +185,9 @@ export class SyncEngine {
 		const outcome = await this.syncFile(file, options);
 		if (outcome === 'conflict') {
 			new Notice(`Skipped "${file.basename}": the post changed in ghost since the last sync. Run "sync current note to ghost" on it to choose a version.`);
+		}
+		if (outcome === 'unlinked') {
+			new Notice(`Skipped "${file.basename}": it has no ghost post yet. Run "sync current note to ghost" on it to create the post.`);
 		}
 		return outcome === 'synced';
 	}
@@ -165,6 +226,12 @@ export class SyncEngine {
 				return 'skipped';
 			}
 
+			// Only a sync the user ran on this note creates a post
+			if (!metadata.ghost_id && !options.interactive) {
+				console.debug(`[Ghost Sync] Skipped ${file.path}: no Ghost post linked; run "Sync current note to ghost" to create it`);
+				return 'unlinked';
+			}
+
 			// Log that we're starting sync
 			console.debug(`[Ghost Sync] Starting sync for ${file.path}`);
 			this.onStatusChange?.('syncing', 'Syncing...');
@@ -183,10 +250,6 @@ export class SyncEngine {
 			// Extract title
 			const title = extractTitle(markdownContent);
 			console.debug('[Ghost Sync] Extracted title:', title);
-
-			// Generate or use existing slug
-			const slug = metadata.slug || generateSlug(title);
-			console.debug('[Ghost Sync] Slug:', slug);
 
 			// Determine status based on g_published and g_published_at
 			//
@@ -260,61 +323,51 @@ export class SyncEngine {
 					// overwrite-ghost: continue and send the note
 				}
 			}
+			const interactive = options.interactive === true;
 			const resolved = resolveStatus(status, currentPost?.status, metadata.ghost_id ? this.settings.syncState[metadata.ghost_id]?.status : undefined);
 			if (resolved.keptGhostStatus) {
 				console.debug(`[Ghost Sync] Post is ${currentPost?.status} in Ghost and the note did not change its status; keeping Ghost's status`);
 				publishedAt = undefined;
 			}
+			const sent = statusToSend(resolved.status, currentPost?.status, interactive);
+			if (sent.blockedPromotion) {
+				console.debug(`[Ghost Sync] ${file.path}: the note asks for ${resolved.status ?? ''}; automatic syncs never publish or schedule, keeping ${currentPost?.status ?? ''}`);
+				publishedAt = undefined;
+				new Notice(`"${title}" was not published or scheduled: only "sync current note to ghost" does that. The rest of the note was synced.`);
+			}
+			// Only a scheduled post takes a date; never re-send the date Ghost already has
+			publishedAt = (sent.status ?? currentPost?.status) === 'scheduled'
+				? scheduleDateToSend(publishedAt, currentPost?.published_at)
+				: undefined;
 
-			console.debug('[Ghost Sync] Final status:', resolved.status ?? `${currentPost?.status} (kept)`);
+			console.debug('[Ghost Sync] Final status:', sent.status ?? `${currentPost?.status} (kept)`);
 
-			// Prepare Ghost post data
+			// Prepare Ghost post data. Empty or missing properties are not sent (see notePostFields).
 			const postData: Record<string, unknown> = {
 				title,
 				lexical,
-				visibility: metadata.post_access,
-				featured: metadata.featured,
-				slug
+				...notePostFields(metadata, title, !metadata.ghost_id)
 			};
-			if (resolved.status) {
-				postData.status = resolved.status;
+			if (sent.status) {
+				postData.status = sent.status;
 			}
 
-			// Add published_at only when scheduling (future date).
+			// Add published_at only when scheduling (future date) to a new date.
 			// Never sent for already-published posts to avoid overwriting Ghost's
 			// real publication timestamp with the original scheduling date.
 			if (publishedAt) {
 				postData.published_at = publishedAt;
 			}
 
-			// Add optional fields — send null to explicitly clear values in Ghost
-			//
-			// NOTE: Ghost's Admin API `excerpt` field is read-only/auto-generated
-			// (a plain-text truncation of the post content) and is silently
-			// ignored on create/update. The writable field — and the one shown
-			// as "Excerpt" in Ghost's admin UI — is `custom_excerpt`.
-			postData.custom_excerpt = metadata.excerpt || null;
-			postData.feature_image = metadata.feature_image || null;
-			if (metadata.tags.length > 0) {
-				postData.tags = metadata.tags.map(name => ({ name }));
-			}
-
-			// Debug logging
 			console.debug('[Ghost Sync] Post data to send:', {
-				title,
+				...postData,
 				lexical: lexical.substring(0, 200) + '...',
-				lexicalLength: lexical.length,
-				custom_excerpt: metadata.excerpt,
-				tags: metadata.tags,
-				status,
-				published_at: publishedAt,
-				visibility: metadata.post_access,
-				featured: metadata.featured,
-				slug
+				lexicalLength: lexical.length
 			});
 
-			// Scheduled/published posts go to site + email unless the note sets <prefix>email: false
-			const email = metadata.email && isLive(resolved.status)
+			// Scheduled/published posts go to site + email unless the note sets <prefix>email: false.
+			// Only an interactive sync can send the email.
+			const email = interactive && metadata.email && isLive(sent.status)
 				? { newsletter: await this.ghostClient.getDefaultNewsletterSlug(), segment: 'all' }
 				: undefined;
 
@@ -464,6 +517,7 @@ export class SyncEngine {
 	async syncAllFiles(): Promise<{ success: number; failed: number }> {
 		const results = { success: 0, failed: 0 };
 		const conflicts: string[] = [];
+		const unlinked: string[] = [];
 
 		try {
 			// Get all files in sync folder ('' = the whole vault)
@@ -485,8 +539,9 @@ export class SyncEngine {
 
 			new Notice(`Syncing ${files.length} file(s)...`);
 
-			// Sync each file
-			// No conflict modal here: a note whose post changed in Ghost is skipped
+			// Sync each file. Not interactive: only posts already linked are updated,
+			// nothing is created, published or emailed, and no conflict modal opens
+			// (a note whose post changed in Ghost is skipped).
 			for (const file of files) {
 				const outcome = await this.syncFile(file);
 				if (outcome === 'synced') {
@@ -494,10 +549,15 @@ export class SyncEngine {
 				} else {
 					results.failed++;
 					if (outcome === 'conflict') conflicts.push(file.basename);
+					if (outcome === 'unlinked') unlinked.push(file.basename);
 				}
 			}
 
 			new Notice(`Sync complete: ${results.success} succeeded, ${results.failed} skipped/failed`);
+			if (unlinked.length > 0) {
+				console.debug(`[Ghost Sync] Skipped ${unlinked.length} note(s) with no Ghost post linked:`, unlinked);
+				new Notice(`Skipped ${unlinked.length} note(s) with no ghost post yet. Run "sync current note to ghost" on a note to create its post.`, 10000);
+			}
 			if (conflicts.length > 0) {
 				new Notice(`Skipped ${conflicts.length} note(s) whose post changed in ghost since the last sync: ${conflicts.join(', ')}. Run "sync current note to ghost" on each to choose a version.`, 15000);
 			}
@@ -510,21 +570,21 @@ export class SyncEngine {
 	}
 
 	/**
-	 * Delete the Ghost post associated with a deleted Obsidian note.
-	 * Only acts if the file has a ghost_id in its frontmatter.
+	 * Ghost post id in a note's frontmatter (undefined if the note is not linked).
 	 */
-	async deletePostForFile(file: TFile): Promise<void> {
-		const cache = this.app.metadataCache.getFileCache(file);
-		const frontmatter = cache?.frontmatter;
-		if (!frontmatter) return;
+	linkedPostId(frontmatter: Record<string, unknown> | undefined): string | undefined {
+		const value = frontmatter?.[`${this.settings.yamlPrefix}id`];
+		return typeof value === 'string' || typeof value === 'number' ? String(value) || undefined : undefined;
+	}
 
-		const postId = frontmatter[`${this.settings.yamlPrefix}id`] as string | undefined;
-		if (!postId) return;
-
+	/**
+	 * Delete a Ghost post. Only call it after the user confirmed it.
+	 */
+	async deletePost(postId: string, noteName: string): Promise<void> {
 		await this.ghostClient.deletePost(postId);
 		delete this.settings.syncState[postId];
 		await this.persistState?.();
-		new Notice(`Post deletado no Ghost: "${file.basename}"`);
+		new Notice(`Deleted the ghost post of "${noteName}"`);
 	}
 
 	/**
