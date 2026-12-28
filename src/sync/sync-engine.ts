@@ -70,13 +70,17 @@ const isLive = (status: GhostPostStatus | undefined): boolean => status === 'pub
 /**
  * Status to send to Ghost.
  *
- * The note's `published` field asks for draft, but Ghost has the post
- * published or scheduled. Two cases:
- * - The last sync left the post live, so the note said published then and
- *   the user changed it since: a deliberate unpublish. Send draft.
- * - Otherwise the post went live outside the plugin (for example with
- *   Ghost's publish button) and the note is stale: keep Ghost's status
- *   (`status: undefined` = do not send it) and `keptGhostStatus` tells the
+ * Ghost's status wins, unless the user changed the note's `published` field
+ * since the last sync. Only live (published/scheduled) vs draft counts.
+ * - Note and Ghost agree (both live or both draft): send what the note asks
+ *   (for example a new schedule date).
+ * - They disagree and the note changed since the last sync (the last sync
+ *   left the post live and the note now asks for draft, or the reverse): a
+ *   deliberate publish or unpublish. Send the note's status.
+ * - They disagree and the note did not change, or there is no record of a
+ *   last sync: the status changed in Ghost (publish button, unpublish,
+ *   unschedule) and the note is stale. Keep Ghost's status
+ *   (`status: undefined` = do not send it); `keptGhostStatus` tells the
  *   caller to write Ghost's status back to the note.
  */
 export function resolveStatus(
@@ -84,10 +88,15 @@ export function resolveStatus(
 	ghostStatus: GhostPostStatus | undefined,
 	lastSyncedStatus: GhostPostStatus | undefined
 ): { status: GhostPostStatus | undefined; keptGhostStatus: boolean } {
-	if (requested === 'draft' && isLive(ghostStatus) && !isLive(lastSyncedStatus)) {
-		return { status: undefined, keptGhostStatus: true };
+	const noteLive = isLive(requested);
+	if (ghostStatus === undefined || noteLive === isLive(ghostStatus)) {
+		return { status: requested, keptGhostStatus: false };
 	}
-	return { status: requested, keptGhostStatus: false };
+	const noteChanged = lastSyncedStatus !== undefined && isLive(lastSyncedStatus) !== noteLive;
+	if (noteChanged) {
+		return { status: requested, keptGhostStatus: false };
+	}
+	return { status: undefined, keptGhostStatus: true };
 }
 
 /**
@@ -192,7 +201,7 @@ export class SyncEngine {
 			//   g_published: true, g_published_at in future → schedule (send published_at)
 			//   g_published: true, g_published_at in past   → publish now (do NOT send
 			//       published_at — let Ghost keep its real publication timestamp)
-			// The sync never drops a live post to draft by itself: see resolveStatus().
+			// Ghost's status wins unless the note's field changed since the last sync: see resolveStatus().
 			let status: GhostPostStatus = 'draft';
 			let publishedAt: string | undefined;
 
@@ -253,7 +262,7 @@ export class SyncEngine {
 			}
 			const resolved = resolveStatus(status, currentPost?.status, metadata.ghost_id ? this.settings.syncState[metadata.ghost_id]?.status : undefined);
 			if (resolved.keptGhostStatus) {
-				console.debug(`[Ghost Sync] Post is ${currentPost?.status} in Ghost and the note is stale; keeping Ghost's status`);
+				console.debug(`[Ghost Sync] Post is ${currentPost?.status} in Ghost and the note did not change its status; keeping Ghost's status`);
 				publishedAt = undefined;
 			}
 
@@ -333,10 +342,15 @@ export class SyncEngine {
 					const baseUrl = this.settings.ghostUrl.replace(/\/$/, '');
 					updates[`${prefix}url`] = `${baseUrl}/ghost/#/editor/post/${metadata.ghost_id}`;
 				}
-				if (resolved.keptGhostStatus) {
+				if (resolved.keptGhostStatus && isLive(ghostPost.status)) {
 					// The note now says what Ghost has: published (or scheduled, with its date)
 					updates[`${prefix}published`] = 'true';
 					updates[`${prefix}published_at`] = `"${ghostPost.published_at ?? ''}"`;
+				} else if (resolved.keptGhostStatus) {
+					// Draft in Ghost: the note now says draft (its date is ignored for drafts)
+					updates[`${prefix}published`] = 'false';
+				}
+				if (resolved.keptGhostStatus) {
 					new Notice(`"${title}" is ${ghostPost.status} in ghost. Kept it ${ghostPost.status} and updated the note.`);
 				}
 				if (Object.keys(updates).length > 0) {
