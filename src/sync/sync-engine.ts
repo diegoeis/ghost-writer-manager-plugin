@@ -1,9 +1,59 @@
-import { App, TFile, Notice } from 'obsidian';
+import { App, TFile, Notice, normalizePath } from 'obsidian';
 import { GhostAPIClient } from '../ghost/api-client';
-import { GhostWriterSettings, GhostPost, GhostPostStatus } from '../types';
-import { parseGhostMetadata, extractContent, updateFrontmatterWithGhostId, updateFrontmatterWithGhostUrl, upsertFrontmatterKeys } from '../frontmatter-parser';
+import { GhostWriterSettings, GhostPost, GhostPostStatus, PostSyncState } from '../types';
+import { parseGhostMetadata, extractContent, updateFrontmatterWithGhostId, updateFrontmatterWithGhostUrl, upsertFrontmatterKeys, upsertGhostMetadata, ghostPostFields, splitFrontmatter, joinFrontmatter } from '../frontmatter-parser';
 import { extractTitle, generateSlug, normalizePaywallMarker } from '../converters/markdown-to-html';
 import { markdownToLexical } from '../converters/markdown-to-lexical';
+import { lexicalToMarkdown } from '../converters/lexical-to-markdown';
+import { contentHash } from './content-fingerprint';
+
+/** What the user picked in the conflict modal. */
+export type ConflictChoice = 'cancel' | 'overwrite-ghost' | 'overwrite-obsidian';
+
+export interface SyncConflict {
+	file: TFile;
+	/** Post title in Ghost. */
+	title: string;
+	/** False when the plugin has no record of a previous sync of this post. */
+	hasHistory: boolean;
+}
+
+export interface SyncOptions {
+	/**
+	 * Asks the user what to do when the post changed in Ghost. Only manual
+	 * syncs pass it; without it (automatic syncs) the note is skipped.
+	 */
+	onConflict?: (conflict: SyncConflict) => Promise<ConflictChoice>;
+}
+
+/**
+ * - synced: note sent to Ghost
+ * - pulled: note replaced with the Ghost version
+ * - cancelled: user cancelled the conflict modal
+ * - conflict: post changed in Ghost, automatic sync skipped the note
+ * - skipped: not a Ghost note, or prevent_sync
+ * - failed: error
+ */
+export type SyncOutcome = 'synced' | 'pulled' | 'cancelled' | 'conflict' | 'skipped' | 'failed';
+
+/**
+ * True when the post content in Ghost changed since the plugin's last sync,
+ * so sending the note would overwrite edits made in Ghost.
+ *
+ * - Ghost has the same content as the note: no conflict.
+ * - No record of a previous sync: conflict (the contents differ and the
+ *   plugin cannot tell which side changed).
+ * - Same updated_at as after the last sync: Ghost did not change.
+ * - Otherwise: conflict only if the content changed (a change to tags or
+ *   status alone is not a conflict).
+ */
+export function ghostChangedSinceSync(post: GhostPost, state: PostSyncState | undefined, localHash: string): boolean {
+	const ghostHash = contentHash(post.title, post.lexical);
+	if (ghostHash === localHash) return false;
+	if (!state?.contentHash) return true;
+	if (state.updatedAt && post.updated_at === state.updatedAt) return false;
+	return ghostHash !== state.contentHash;
+}
 
 const isLive = (status: GhostPostStatus | undefined): boolean => status === 'published' || status === 'scheduled';
 
@@ -40,6 +90,8 @@ export class SyncEngine {
 	public onStatusChange?: (status: 'idle' | 'syncing' | 'success' | 'error', message?: string) => void;
 	/** Saves the plugin data (sync state included). */
 	public persistState?: () => Promise<void>;
+	/** Vault-relative folder for copies of notes replaced by the Ghost version. */
+	public backupDir?: string;
 
 	constructor(app: App, settings: GhostWriterSettings, ghostClient: GhostAPIClient) {
 		this.app = app;
@@ -48,9 +100,22 @@ export class SyncEngine {
 	}
 
 	/**
-	 * Sync a single file to Ghost
+	 * Sync a single file to Ghost. Returns true when the note was sent.
+	 * Without `options.onConflict`, a note whose post changed in Ghost is
+	 * skipped with a notice.
 	 */
-	async syncFileToGhost(file: TFile): Promise<boolean> {
+	async syncFileToGhost(file: TFile, options: SyncOptions = {}): Promise<boolean> {
+		const outcome = await this.syncFile(file, options);
+		if (outcome === 'conflict') {
+			new Notice(`Skipped "${file.basename}": the post changed in ghost since the last sync. Run "sync current note to ghost" on it to choose a version.`);
+		}
+		return outcome === 'synced';
+	}
+
+	/**
+	 * Sync a single file to Ghost and tell what happened.
+	 */
+	async syncFile(file: TFile, options: SyncOptions = {}): Promise<SyncOutcome> {
 		try {
 			// Read file content
 			const content = await this.app.vault.read(file);
@@ -66,19 +131,19 @@ export class SyncEngine {
 
 			if (!cache?.frontmatter) {
 				// Silently skip files without frontmatter (not an error)
-				return false;
+				return 'skipped';
 			}
 
 			// Extract Ghost metadata
 			const metadata = parseGhostMetadata(cache.frontmatter, this.settings.yamlPrefix);
 			if (!metadata) {
 				// Silently skip files without Ghost properties (not an error)
-				return false;
+				return 'skipped';
 			}
 
 			// Check if sync is disabled
 			if (metadata.prevent_sync) {
-				return false;
+				return 'skipped';
 			}
 
 			// Log that we're starting sync
@@ -150,6 +215,32 @@ export class SyncEngine {
 
 			// For an existing post, read Ghost's current state before deciding what to send
 			const currentPost = metadata.ghost_id ? await this.ghostClient.getPost(metadata.ghost_id) : undefined;
+
+			// Never overwrite edits made in Ghost without asking
+			if (currentPost && metadata.ghost_id) {
+				const state = this.settings.syncState[metadata.ghost_id];
+				if (ghostChangedSinceSync(currentPost, state, contentHash(title, lexical))) {
+					const conflict: SyncConflict = { file, title: currentPost.title, hasHistory: Boolean(state?.contentHash) };
+					if (!options.onConflict) {
+						console.warn(`[Ghost Sync] Skipped ${file.path}: post ${currentPost.id} changed in Ghost since the last sync`);
+						this.onStatusChange?.('idle');
+						return 'conflict';
+					}
+					const choice = await options.onConflict(conflict);
+					console.debug(`[Ghost Sync] Conflict on ${file.path}: user chose ${choice}`);
+					if (choice === 'cancel') {
+						new Notice('Sync cancelled. The note and the ghost post did not change.');
+						this.onStatusChange?.('idle');
+						return 'cancelled';
+					}
+					if (choice === 'overwrite-obsidian') {
+						await this.pullFromGhost(file, currentPost);
+						this.onStatusChange?.('success', `Pulled: ${currentPost.title}`);
+						return 'pulled';
+					}
+					// overwrite-ghost: continue and send the note
+				}
+			}
 			const resolved = resolveStatus(status, currentPost?.status, metadata.ghost_id ? this.settings.syncState[metadata.ghost_id]?.status : undefined);
 			if (resolved.keptGhostStatus) {
 				console.debug(`[Ghost Sync] Post is ${currentPost?.status} in Ghost and the note is stale; keeping Ghost's status`);
@@ -273,21 +364,77 @@ export class SyncEngine {
 				}, 3000); // Wait 3 seconds (longer than debounce timeout)
 			}
 
-			// Update last sync time and what the plugin now knows about the post
+			// Update last sync time and what the plugin now knows about the post.
+			// Hash what Ghost stored; fall back to what was sent if the response has no Lexical.
 			this.settings.lastSync = Date.now();
-			this.settings.syncState[ghostPost.id] = { status: ghostPost.status };
-			await this.persistState?.();
+			await this.recordSync(ghostPost, ghostPost.lexical ? undefined : lexical);
 
 			this.onStatusChange?.('success', `Synced: ${title}`);
-			return true;
+			return 'synced';
 		} catch (error) {
 			console.error(`[Ghost Sync] Error syncing ${file.path}:`, error);
 			if (this.settings.showSyncNotifications) {
 				new Notice(`Failed to sync ${file.name}: ${(error as Error).message}`);
 			}
 			this.onStatusChange?.('error', `Error: ${(error as Error).message}`);
-			return false;
+			return 'failed';
 		}
+	}
+
+	/**
+	 * Remember the post as the plugin left it, to detect later edits in Ghost.
+	 */
+	private async recordSync(post: GhostPost, sentLexical?: string): Promise<void> {
+		this.settings.syncState[post.id] = {
+			status: post.status,
+			updatedAt: post.updated_at,
+			contentHash: contentHash(post.title, sentLexical ?? post.lexical)
+		};
+		await this.persistState?.();
+	}
+
+	/**
+	 * Replace the note body with the Ghost version ("Overwrite Obsidian version").
+	 * Saves a copy of the old note first, keeps the frontmatter and updates the
+	 * Ghost fields in it.
+	 */
+	async pullFromGhost(file: TFile, post: GhostPost): Promise<void> {
+		const oldContent = await this.app.vault.read(file);
+		const backupPath = await this.backupNote(file, oldContent);
+		const { markdown, unsupported } = lexicalToMarkdown(post.title, post.lexical);
+		const fields = ghostPostFields(post);
+
+		await this.app.vault.process(file, current => {
+			const withMetadata = upsertGhostMetadata(current, fields, this.settings.yamlPrefix);
+			const parsed = splitFrontmatter(withMetadata);
+			return parsed ? joinFrontmatter(parsed.raw, `\n${markdown}`) : markdown;
+		});
+		await this.recordSync(post);
+
+		console.debug(`[Ghost Sync] Replaced ${file.path} with the Ghost version; old note saved to ${backupPath}`);
+		new Notice(`Replaced the note with the ghost version. Old version saved to: ${backupPath}`, 10000);
+		if (unsupported.length > 0) {
+			console.warn(`[Ghost Sync] ${file.path}: Markdown cannot fully express: ${unsupported.join(', ')}`);
+			new Notice(`Check the note: ${unsupported.join(', ')} from ghost could not be fully converted to Markdown. Syncing the note back would change them in ghost.`, 10000);
+		}
+	}
+
+	/**
+	 * Write a copy of a note to the backup folder. Returns its vault path.
+	 */
+	private async backupNote(file: TFile, content: string): Promise<string> {
+		if (!this.backupDir) {
+			throw new Error('No backup folder set; the note was not replaced');
+		}
+		const adapter = this.app.vault.adapter;
+		const dir = normalizePath(this.backupDir);
+		if (!(await adapter.exists(dir))) {
+			await adapter.mkdir(dir);
+		}
+		const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+		const path = normalizePath(`${dir}/${file.basename} ${stamp}.md`);
+		await adapter.write(path, content);
+		return path;
 	}
 
 	/**
@@ -295,6 +442,7 @@ export class SyncEngine {
 	 */
 	async syncAllFiles(): Promise<{ success: number; failed: number }> {
 		const results = { success: 0, failed: 0 };
+		const conflicts: string[] = [];
 
 		try {
 			// Get all files in sync folder
@@ -317,16 +465,21 @@ export class SyncEngine {
 			new Notice(`Syncing ${files.length} file(s)...`);
 
 			// Sync each file
+			// No conflict modal here: a note whose post changed in Ghost is skipped
 			for (const file of files) {
-				const success = await this.syncFileToGhost(file);
-				if (success) {
+				const outcome = await this.syncFile(file);
+				if (outcome === 'synced') {
 					results.success++;
 				} else {
 					results.failed++;
+					if (outcome === 'conflict') conflicts.push(file.basename);
 				}
 			}
 
 			new Notice(`Sync complete: ${results.success} succeeded, ${results.failed} skipped/failed`);
+			if (conflicts.length > 0) {
+				new Notice(`Skipped ${conflicts.length} note(s) whose post changed in ghost since the last sync: ${conflicts.join(', ')}. Run "sync current note to ghost" on each to choose a version.`, 15000);
+			}
 		} catch (error) {
 			console.error('[Ghost Sync] Error in syncAllFiles:', error);
 			new Notice(`Sync failed: ${(error as Error).message}`);

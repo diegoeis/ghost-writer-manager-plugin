@@ -6,7 +6,8 @@ import { SyncEngine } from './src/sync/sync-engine';
 import { CalendarView, CALENDAR_VIEW_TYPE } from './src/views/calendar-view';
 import { ImportFromGhostModal } from './src/modals/import-from-ghost-modal';
 import { LinkToGhostModal } from './src/modals/link-to-ghost-modal';
-import { updateFrontmatterWithGhostUrl, updateFrontmatterWithGhostId, upsertGhostMetadata, splitFrontmatter, joinFrontmatter, upsertFrontmatterKeys } from './src/frontmatter-parser';
+import { SyncConflictModal } from './src/modals/sync-conflict-modal';
+import { updateFrontmatterWithGhostUrl, updateFrontmatterWithGhostId, upsertGhostMetadata, splitFrontmatter, joinFrontmatter, upsertFrontmatterKeys, ghostPostFields } from './src/frontmatter-parser';
 import { htmlToMarkdown } from './src/converters/html-to-markdown';
 import { paywallDecorationPlugin, paywallDeduplicateExtension } from './src/editor/paywall-decoration';
 
@@ -40,6 +41,8 @@ export default class GhostWriterManagerPlugin extends Plugin {
 		this.syncEngine = new SyncEngine(this.app, this.settings, this.ghostClient);
 		// Sync state lives in data.json; save it without restarting the periodic sync
 		this.syncEngine.persistState = () => this.saveData(this.settings);
+		// Copies of notes replaced by "Overwrite Obsidian version" (outside the vault's notes, never synced)
+		this.syncEngine.backupDir = `${this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`}/backups`;
 
 		// Connect sync engine to status bar
 		this.syncEngine.onStatusChange = (status, message) => {
@@ -596,22 +599,10 @@ export default class GhostWriterManagerPlugin extends Plugin {
 			if (source === 'ghost') {
 				// Ghost → Obsidian: upsert Ghost metadata into existing frontmatter.
 				// All non-Ghost keys the user already has are preserved.
-				const tags = (post.tags ?? []).map(t => t.name);
-				const tagsYaml = tags.length > 0
-					? `[${tags.map(t => `"${t}"`).join(', ')}]`
-					: '[]';
-
 				const ghostFields: Record<string, string> = {
-					post_access: post.visibility ?? 'public',
-					published: (post.status === 'published' || post.status === 'scheduled') ? 'true' : 'false',
-					published_at: `"${post.published_at ?? ''}"`,
-					featured: post.featured ? 'true' : 'false',
-					tags: tagsYaml,
-					excerpt: `"${post.custom_excerpt ?? post.excerpt ?? ''}"`,
-					feature_image: `"${post.feature_image ?? ''}"`,
+					...ghostPostFields(post),
 					prevent_sync: 'false',
 					id: post.id,
-					slug: post.slug,
 					url: ghostUrl
 				};
 
@@ -652,8 +643,8 @@ export default class GhostWriterManagerPlugin extends Plugin {
 				// Move to sync folder if necessary
 				const movedFile = await this.ensureInSyncFolder(file);
 
-				// Sync the note to Ghost (overwrites Ghost post)
-				await this.syncEngine.syncFileToGhost(movedFile ?? file);
+				// Sync the note to Ghost (overwrites Ghost post): the user already chose Obsidian as the source
+				await this.syncEngine.syncFileToGhost(movedFile ?? file, { onConflict: () => Promise.resolve('overwrite-ghost') });
 
 				new Notice(`Linked and synced note to Ghost: "${file.basename}"`);
 			}
@@ -743,11 +734,13 @@ export default class GhostWriterManagerPlugin extends Plugin {
 			targetFile = movedFile;
 		}
 
-		// Run sync with user feedback
+		// Run sync with user feedback. If the post changed in Ghost, ask which version wins.
 		new Notice(`Syncing "${targetFile.basename}"…`);
-		const success = await this.syncEngine.syncFileToGhost(targetFile);
+		const outcome = await this.syncEngine.syncFile(targetFile, {
+			onConflict: ({ title, hasHistory }) => new SyncConflictModal(this.app, title, hasHistory).choose()
+		});
 
-		if (!success) {
+		if (outcome === 'failed' || outcome === 'skipped') {
 			new Notice(`Sync failed for "${targetFile.basename}". Check the console for details.`);
 		}
 	}

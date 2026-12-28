@@ -24,6 +24,10 @@ export interface GhostWriterSettings {
 export interface PostSyncState {
 	/** Ghost status after the last sync. A drop to draft is deliberate only if this was published/scheduled. */
 	status: GhostPostStatus;
+	/** Ghost's updated_at after the last sync. Same value = the post did not change in Ghost. */
+	updatedAt?: string;
+	/** Hash of the post content (title + body) after the last sync. See content-fingerprint.ts. */
+	contentHash?: string;
 }
 
 /**

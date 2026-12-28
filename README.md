@@ -114,7 +114,7 @@ Available commands (Cmd/Ctrl + P):
 - **Open Ghost editorial calendar** - Open the calendar sidebar view
 - **Create new Ghost post** - Generate new post with Ghost properties template
 - **Add Ghost properties to current note** - Add Ghost properties to existing note
-- **Sync current note to Ghost** - Force sync of active file
+- **Sync current note to Ghost** - Sync the active file. If the post changed in Ghost since the last sync, asks which version to keep
 - **Debug commands** - Show properties, test JWT, view file data
 
 ### YAML Frontmatter
@@ -169,6 +169,22 @@ Control when posts are published:
 - **Unpublish**: change `g_published` from `true` to `false` and sync. The post goes back to draft.
 
 The sync never moves a published or scheduled post back to draft by itself. If the post is published or scheduled in Ghost (for example, you used Ghost's publish button) and the note still says `g_published: false`, the sync keeps Ghost's status and updates the note to `g_published: true` with Ghost's date. To unpublish, the note must say `g_published: true` at one sync and `false` at a later sync.
+
+### Edits made in Ghost (conflicts)
+
+The sync sends the note to Ghost. Before it overwrites a post, it checks if the post content (title and body) changed in Ghost since the plugin's last sync of it. A change to tags, status or other settings in Ghost is not a conflict.
+
+- Only the note changed: the sync sends the note, as usual.
+- The post changed in Ghost: **Sync current note to Ghost** opens a modal with three options:
+  - **Cancel**: nothing changes, in the note or in Ghost.
+  - **Overwrite ghost version**: sends the note to Ghost and replaces the post (draft or published).
+  - **Overwrite Obsidian version**: replaces the note body with the Ghost post, converted to Markdown, and updates the note's Ghost properties (other properties stay). Before that, the plugin saves a copy of the old note to `.obsidian/plugins/ghost-writer-manager/backups/` (a notice shows the full path).
+- Automatic syncs (periodic sync, sync all) never open the modal. They skip the note, show a notice and log it in the console. Run **Sync current note to Ghost** on the note to choose a version.
+- A note with no sync record yet (for example, the first sync after you update the plugin) is compared with the Ghost post. If the texts differ, the plugin asks (or skips, in automatic syncs).
+
+The plugin keeps what it saw in Ghost after each sync (status, `updated_at` and a hash of the content) in its `data.json`, keyed by the Ghost post id. Nothing is added to your notes.
+
+The Markdown conversion keeps headings, paragraphs, bold, italic, code, links, nested lists, quotes, code blocks, images and the paywall marker. Ghost content that the plugin's Markdown cannot express (image captions, galleries, bookmarks, HTML cards and other cards) is converted as well as possible and listed in a notice: if you sync the note back, these change in Ghost.
 
 ## Development
 
@@ -238,7 +254,7 @@ const DEV_MODE = true; // Set to false for production builds
 - [ ] Two-way sync (Ghost → Obsidian)
 - [ ] Ghost pages support
 - [ ] Media upload support
-- [ ] Conflict resolution
+- [x] Conflict detection: ask before overwriting edits made in Ghost (Unreleased)
 - [ ] Bulk operations
 - [ ] Post templates
 

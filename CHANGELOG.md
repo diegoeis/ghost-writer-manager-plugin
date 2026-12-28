@@ -7,7 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Conflict modal: when the post content changed in Ghost since the last sync, "Sync current note to ghost" asks to cancel, overwrite the Ghost version or overwrite the Obsidian version (#2)
+- "Overwrite Obsidian version" converts the post's Lexical to Markdown (new `lexical-to-markdown.ts`, the inverse of the Markdown → Lexical converter) and saves a copy of the old note to `.obsidian/plugins/ghost-writer-manager/backups/` first
+- Automatic syncs skip a note whose post changed in Ghost, with a notice and a console log, instead of overwriting the post
+- Per-post sync state (status, `updated_at`, content hash) in `data.json`
+
 ### Fixed
+- Writing Ghost data into a note no longer copies Ghost's auto-generated excerpt into the excerpt property, and quotes or line breaks in the excerpt and tags no longer break the YAML (link note to Ghost post)
 - Sync no longer moves a published or scheduled post back to draft when the note is stale (`g_published: false`, for example after publishing with Ghost's button). The sync keeps Ghost's status and writes it back to the note. Changing `g_published` from `true` to `false` still unpublishes (#2)
 
 ## [0.2.16] - 2026-12-27

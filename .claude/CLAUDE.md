@@ -165,7 +165,7 @@ Full product scope is defined in `docs/prd-001-ghost-writer-manager-plugin.md`.
 
 1. **Authentication**: Must use Ghost Admin API with JWT tokens, stored in Obsidian Keychain
 2. **Sync Timing**: Only sync posts created/modified after plugin installation (no historical import in v1)
-3. **Conflict Resolution**: Automatic merge when possible; user prompt only when necessary
+3. **Conflict Resolution**: no merge. If the post content changed in Ghost since the last sync (data.json `syncState`), a manual sync asks (cancel / overwrite Ghost / overwrite Obsidian) and automatic syncs skip the note
 4. **Data Integrity**: Verify content checksums before/after sync to prevent data loss
 5. **Success Metrics**: Target ≥99% sync success rate, ≥95% automatic conflict resolution
 

@@ -1,4 +1,4 @@
-import { GhostPostAccess } from './types';
+import { GhostPost, GhostPostAccess } from './types';
 
 /**
  * Ghost metadata extracted from frontmatter
@@ -246,4 +246,25 @@ export function upsertGhostMetadata(
 		prefixedFields[`${prefix}${key}`] = value;
 	}
 	return upsertFrontmatterKeys(fileContent, prefixedFields);
+}
+
+/**
+ * Note fields (without prefix, as YAML values) that come from a Ghost post.
+ * Use with upsertGhostMetadata() to write a Ghost post's state into a note.
+ */
+export function ghostPostFields(post: GhostPost): Record<string, string> {
+	// JSON strings are valid YAML double-quoted strings: quotes and line breaks stay escaped
+	const quote = (value: string | null | undefined): string => JSON.stringify(value ?? '');
+	const tags = (post.tags ?? []).map(t => quote(t.name));
+	return {
+		post_access: post.visibility ?? 'public',
+		published: (post.status === 'published' || post.status === 'scheduled') ? 'true' : 'false',
+		published_at: quote(post.published_at),
+		featured: post.featured ? 'true' : 'false',
+		tags: `[${tags.join(', ')}]`,
+		// The note's excerpt maps to custom_excerpt. Ghost's auto excerpt is generated from the body; never copy it.
+		excerpt: quote(post.custom_excerpt),
+		feature_image: quote(post.feature_image),
+		slug: post.slug
+	};
 }

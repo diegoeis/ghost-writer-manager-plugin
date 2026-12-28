@@ -25,10 +25,13 @@ src/
 ├── ghost/                      # Ghost Admin API integration
 │   └── api-client.ts          # JWT auth, CRUD operations for posts
 ├── sync/                       # Synchronization engine
-│   └── sync-engine.ts         # Auto-sync, conflict resolution
+│   ├── sync-engine.ts         # Sync, status rules, conflict detection, pull from Ghost
+│   └── content-fingerprint.ts # Normalised post content + hash, to detect edits made in Ghost
 ├── converters/                 # Content format conversion
 │   ├── markdown-to-lexical.ts # Obsidian → Ghost format
-│   └── lexical-to-markdown.ts # Ghost → Obsidian format (future)
+│   ├── lexical-to-markdown.ts # Ghost → Obsidian format (inverse of markdown-to-lexical)
+│   └── html-to-markdown.ts    # Ghost HTML → Markdown (import and link commands)
+├── modals/                     # Import, link and sync-conflict modals
 ├── metadata/                   # YAML frontmatter management
 ├── views/                      # UI components
 │   └── calendar-view.ts       # Editorial calendar sidebar (ItemView)
@@ -41,7 +44,7 @@ src/
 
 1. **Authentication**: Ghost Admin API with JWT tokens, stored securely in Obsidian Keychain
 2. **Sync Strategy**: One-way sync (Obsidian → Ghost); bidirectional planned for future
-3. **Conflict Resolution**: Intelligent merge when possible, user prompt when necessary
+3. **Conflict Resolution**: no merge. `data.json` → `syncState[postId]` keeps the Ghost status, `updated_at` and content hash after each sync. If the post content changed in Ghost since then, a manual sync asks (cancel / overwrite Ghost / overwrite Obsidian) and automatic syncs skip the note. The sync never drops a published/scheduled post to draft unless the last sync left it live (deliberate unpublish)
 4. **YAML Control**: All Ghost metadata managed via configurable prefixed YAML properties (default: `g_`)
 5. **Sync Folder**: Isolated folder in vault for Ghost-synced posts only
 6. **Calendar View**: `ItemView` in sidebar, loads posts via Ghost API filtered by month, status dots via CSS pseudo-elements
