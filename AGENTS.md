@@ -6,7 +6,7 @@ This file provides guidance for AI agents working with the Ghost Writer Manager 
 
 **Ghost Writer Manager** is an Obsidian plugin that provides bidirectional synchronization between Obsidian vaults and Ghost CMS. It enables content creators to write in Obsidian and manage Ghost publications directly from their vault, with full editorial control via YAML frontmatter and an integrated editorial calendar.
 
-**Current Status**: v0.2.1 - One-way sync and editorial calendar are implemented and working. Bidirectional sync is planned for a future release.
+**Current Status**: v0.3.1 - Sync to Ghost with conflict detection (modal + pull from Ghost with backup), import/link from Ghost (Lexical → Markdown), editorial calendar. Automatic syncs only update linked posts; deleting a linked note asks first. Listed in the Obsidian community store.
 
 ## Quick Context
 
@@ -26,12 +26,13 @@ src/
 │   └── api-client.ts          # JWT auth, CRUD operations for posts
 ├── sync/                       # Synchronization engine
 │   ├── sync-engine.ts         # Sync, status rules, conflict detection, pull from Ghost
-│   └── content-fingerprint.ts # Normalised post content + hash, to detect edits made in Ghost
+│   ├── content-fingerprint.ts # Normalised post content + hash, to detect edits made in Ghost
+│   └── sync-folder.ts         # Sync folder path rules ('/', '.', '' = whole vault)
 ├── converters/                 # Content format conversion
 │   ├── markdown-to-lexical.ts # Obsidian → Ghost format
 │   ├── lexical-to-markdown.ts # Ghost → Obsidian format (inverse of markdown-to-lexical)
-│   └── html-to-markdown.ts    # Ghost HTML → Markdown (import and link commands)
-├── modals/                     # Import, link and sync-conflict modals
+│   └── html-to-markdown.ts    # Fallback for legacy mobiledoc posts (no Lexical); only lexical-to-markdown calls it
+├── modals/                     # Import, link, sync-conflict and delete-post modals
 ├── metadata/                   # YAML frontmatter management
 ├── views/                      # UI components
 │   └── calendar-view.ts       # Editorial calendar sidebar (ItemView)
@@ -43,10 +44,10 @@ src/
 ### Key Design Decisions
 
 1. **Authentication**: Ghost Admin API with JWT tokens, stored securely in Obsidian Keychain
-2. **Sync Strategy**: One-way sync (Obsidian → Ghost); bidirectional planned for future
-3. **Conflict Resolution**: no merge. `data.json` → `syncState[postId]` keeps the Ghost status, `updated_at` and content hash after each sync. If the post content changed in Ghost since then, a manual sync asks (cancel / overwrite Ghost / overwrite Obsidian) and automatic syncs skip the note. The sync never drops a published/scheduled post to draft unless the last sync left it live (deliberate unpublish)
+2. **Sync Strategy**: the note is the source; Ghost → note only by user choice (conflict modal, import, link). Only an interactive sync (`SyncOptions.interactive`: sync current note, schedule, link) creates, publishes/schedules or emails. The periodic sync, "Sync with ghost" and sync on save only update linked posts (`g_id`). Empty or missing note properties are not sent. Deleting a linked note asks (Keep is the default; batch delete keeps all)
+3. **Conflict Resolution**: no merge. `data.json` → `syncState[postId]` keeps the Ghost status, `updated_at` and content hash after each sync. If the post content changed in Ghost since then, a manual sync asks (cancel / overwrite Ghost / overwrite Obsidian) and automatic syncs skip the note. Status is symmetric: Ghost's status wins unless the note's `published` field changed since the last sync (see `resolveStatus`, `statusToSend`)
 4. **YAML Control**: All Ghost metadata managed via configurable prefixed YAML properties (default: `g_`)
-5. **Sync Folder**: Isolated folder in vault for Ghost-synced posts only
+5. **Sync Folder**: folder for Ghost-synced posts, subfolders included; `/`, `.` or empty = the whole vault (`sync-folder.ts`)
 6. **Calendar View**: `ItemView` in sidebar, loads posts via Ghost API filtered by month, status dots via CSS pseudo-elements
 
 ## Development Workflow
@@ -236,13 +237,14 @@ Built-in debug commands (Cmd/Ctrl + P):
 ## Product Requirements Summary
 
 **Core Features**:
-- ✅ One-way sync (Obsidian → Ghost)
+- ✅ Sync Obsidian → Ghost (automatic syncs update linked posts only)
 - ✅ YAML metadata control (all Ghost properties)
 - ✅ Post scheduling system
 - ✅ Periodic sync with configurable interval
 - ✅ Markdown to Lexical conversion
 - ✅ Editorial calendar sidebar view (v0.2.0)
-- ⏳ Bidirectional sync (future)
+- ✅ Conflict modal + pull from Ghost with backup (v0.3.0); import/link from Lexical (v0.3.1)
+- ⏳ Automatic Ghost → note sync (future)
 - ⏳ Ghost Pages support (future)
 
 **Out of Scope**:
