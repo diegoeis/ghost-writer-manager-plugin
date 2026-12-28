@@ -49,6 +49,8 @@ export function markdownToLexical(markdown: string): string {
 
 	let i = 0;
 	let skippedFirstH1 = false;
+	// Index of the line that produced the last node, when that node is a paragraph
+	let paragraphLine = -1;
 
 	while (i < lines.length) {
 		const line = lines[i];
@@ -62,6 +64,20 @@ export function markdownToLexical(markdown: string): string {
 		// Members-only paywall marker
 		if (line.trim() === '--members-only--') {
 			nodes.push(createPaywall());
+			i++;
+			continue;
+		}
+
+		// Horizontal rule: ---, ***, ___ (spaces between allowed)
+		if (isThematicBreak(line)) {
+			if (i > 0 && paragraphLine === i - 1 && /^ {0,3}-/.test(line)) {
+				// `text` + `---` right below it is a level-2 heading (setext), as Obsidian shows it
+				nodes.pop();
+				nodes.push(createHeading(lines[i - 1].trim(), 2));
+			} else {
+				nodes.push(createHorizontalRule());
+			}
+			paragraphLine = -1;
 			i++;
 			continue;
 		}
@@ -133,6 +149,7 @@ export function markdownToLexical(markdown: string): string {
 
 		// Regular paragraph
 		nodes.push(createParagraph(line));
+		paragraphLine = i;
 		i++;
 	}
 
@@ -230,7 +247,17 @@ function isBlockStart(line: string): boolean {
 		|| trimmed.startsWith('```')
 		|| trimmed === '--members-only--'
 		|| /^!\[[^\]]*\]\([^)]+\)$/.test(trimmed)
-		|| /^(\*{3,}|-{3,}|_{3,})$/.test(trimmed);
+		|| isThematicBreak(line);
+}
+
+/**
+ * A horizontal rule line (CommonMark thematic break): 3 or more `-`, `*` or
+ * `_`, optionally with spaces between, indented up to 3 spaces. The
+ * `--members-only--` marker and frontmatter fences never reach this check
+ * (the marker has letters; the frontmatter is removed before conversion).
+ */
+function isThematicBreak(line: string): boolean {
+	return /^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(line);
 }
 
 /**
@@ -257,6 +284,9 @@ function parseList(lines: string[], start: number): { items: MarkdownListItem[];
 			i++;
 			continue;
 		}
+
+		// `- - -` and `* * *` are horizontal rules, not list items
+		if (isThematicBreak(line)) break;
 
 		const match = line.match(LIST_ITEM_PATTERN);
 		if (match) {
@@ -417,6 +447,16 @@ function createImage(src: string, alt: string): LexicalNode {
 		format: '',
 		indent: 0,
 		direction: null
+	};
+}
+
+/**
+ * Create a horizontal rule node (Ghost/Koenig `horizontalrule`, rendered as <hr>)
+ */
+function createHorizontalRule(): LexicalNode {
+	return {
+		type: 'horizontalrule',
+		version: 1
 	};
 }
 
