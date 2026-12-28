@@ -5,7 +5,7 @@ All notable changes to the Ghost Writer Manager plugin will be documented in thi
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-28
 
 ### Added
 - Conflict modal: when the post content changed in Ghost since the last sync, "Sync current note to ghost" asks to cancel, overwrite the Ghost version or overwrite the Obsidian version (#2)

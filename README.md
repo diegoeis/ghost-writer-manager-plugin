@@ -254,7 +254,7 @@ const DEV_MODE = true; // Set to false for production builds
 - [ ] Two-way sync (Ghost → Obsidian)
 - [ ] Ghost pages support
 - [ ] Media upload support
-- [x] Conflict detection: ask before overwriting edits made in Ghost (Unreleased)
+- [x] Conflict detection: ask before overwriting edits made in Ghost (since v0.3.0)
 - [ ] Bulk operations
 - [ ] Post templates
 
