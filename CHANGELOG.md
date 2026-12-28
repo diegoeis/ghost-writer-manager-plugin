@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.16] - 2026-12-27
+
+### Fixed
+- Indented sub-items (2 spaces, 4 spaces or tab; bullet and numbered; any depth) now sync to Ghost as nested lists instead of paragraphs with a literal `- `
+- An indented line right below a list item continues that item
+- Trailing spaces in list items are trimmed
+- Two lists separated only by a blank line now become one list
+- Send `custom_excerpt` (Ghost's writable excerpt field) instead of the read-only `excerpt`
+- Rename the `no_sync` property to `prevent_sync`, keeping `no_sync` as a legacy fallback
+- Link URLs with underscores or asterisks are no longer parsed as bold/italic
+- Schedule command creates the post in Ghost first when it has no id, pushes the schedule to Ghost and refreshes the calendar
+- Rescheduling a published post reverts it to draft first (Ghost rejects published → scheduled)
+- Schedule command no longer uses the note's own scheduled post as the anchor
+- Scheduled/published posts go to site + email; `<prefix>email: false` publishes to the site only
+
 ## [0.2.1] - 2026-02-19
 
 ### Fixed
