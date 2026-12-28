@@ -2,13 +2,13 @@ import { App, Plugin, PluginSettingTab, Setting, Notice, TFile, debounce, Modal,
 import { GhostWriterSettings, DEFAULT_SETTINGS, GhostPost } from './src/types';
 import { GhostAPIClient } from './src/ghost/api-client';
 import { generateNewPostTemplate, addGhostPropertiesToContent } from './src/templates';
-import { SyncEngine } from './src/sync/sync-engine';
+import { SyncEngine, noticeUnsupported } from './src/sync/sync-engine';
 import { CalendarView, CALENDAR_VIEW_TYPE } from './src/views/calendar-view';
 import { ImportFromGhostModal } from './src/modals/import-from-ghost-modal';
 import { LinkToGhostModal } from './src/modals/link-to-ghost-modal';
 import { SyncConflictModal } from './src/modals/sync-conflict-modal';
 import { updateFrontmatterWithGhostUrl, updateFrontmatterWithGhostId, upsertGhostMetadata, splitFrontmatter, joinFrontmatter, upsertFrontmatterKeys, ghostPostFields } from './src/frontmatter-parser';
-import { htmlToMarkdown } from './src/converters/html-to-markdown';
+import { ghostPostToMarkdown } from './src/converters/lexical-to-markdown';
 import { paywallDecorationPlugin, paywallDeduplicateExtension } from './src/editor/paywall-decoration';
 import { syncFolderPath, isInSyncFolder, pathInSyncFolder } from './src/sync/sync-folder';
 
@@ -507,34 +507,23 @@ export default class GhostWriterManagerPlugin extends Plugin {
 			// Ensure sync folder exists
 			const folder = await this.ensureSyncFolder();
 
-			// Build YAML frontmatter from Ghost post data
-			const tags = (post.tags ?? []).map(t => t.name);
-			const tagsYaml = tags.length > 0
-				? `[${tags.map(t => `"${t}"`).join(', ')}]`
-				: '[]';
-
-			const frontmatter = [
-				`${prefix}post_access: ${post.visibility ?? 'public'}`,
-				`${prefix}published: ${(post.status === 'published' || post.status === 'scheduled') ? 'true' : 'false'}`,
-				`${prefix}published_at: "${post.published_at ?? ''}"`,
-				`${prefix}featured: ${post.featured ? 'true' : 'false'}`,
-				`${prefix}tags: ${tagsYaml}`,
-				`${prefix}excerpt: "${post.custom_excerpt ?? post.excerpt ?? ''}"`,
-				`${prefix}feature_image: "${post.feature_image ?? ''}"`,
-				`${prefix}prevent_sync: false`,
-				`${prefix}id: ${post.id}`,
-				`${prefix}slug: ${post.slug}`,
-				`${prefix}url: ${ghostUrl}`
-			].join('\n');
+			// Build YAML frontmatter from Ghost post data (same fields as link and overwrite Obsidian version)
+			const fields: Record<string, string> = {
+				...ghostPostFields(post),
+				prevent_sync: 'false',
+				id: post.id,
+				url: ghostUrl
+			};
+			const frontmatter = Object.entries(fields).map(([key, value]) => `${prefix}${key}: ${value}`).join('\n');
 
 			// Use the post title as the note title/filename
 			const title = post.title || 'Untitled Post';
 			const safeFileName = title.replace(/[\\/:*?"<>|]/g, '-').trim();
 			const filePath = pathInSyncFolder(folder, `${safeFileName}.md`);
 
-			// Convert Ghost HTML content to Markdown for the note body
-			const bodyMarkdown = htmlToMarkdown(post.html ?? '');
-			const content = `---\n${frontmatter}\n---\n\n# ${title}\n\n${bodyMarkdown}`;
+			// Convert the post (Lexical) to Markdown for the note body: title as H1, then the body
+			const { markdown, unsupported } = ghostPostToMarkdown({ ...post, title });
+			const content = `---\n${frontmatter}\n---\n\n${markdown}`;
 
 			// Avoid overwriting an existing file
 			let finalPath = filePath;
@@ -550,6 +539,7 @@ export default class GhostWriterManagerPlugin extends Plugin {
 			await leaf.openFile(file);
 
 			new Notice(`Imported: "${title}"`);
+			noticeUnsupported(file.path, unsupported);
 		} catch (error) {
 			console.error('[Ghost Import] Error importing post:', error);
 			new Notice(`Failed to import post: ${(error as Error).message}`);
@@ -602,21 +592,18 @@ export default class GhostWriterManagerPlugin extends Plugin {
 				let content = await this.app.vault.read(file);
 				content = upsertGhostMetadata(content, ghostFields, prefix);
 
-				// Replace the note body with the Ghost post content (HTML → Markdown).
+				// Replace the note body with the Ghost post content (Lexical → Markdown).
 				// We keep the frontmatter intact and only overwrite the body.
-				const bodyMarkdown = htmlToMarkdown(post.html ?? '');
-				const parsed = splitFrontmatter(content);
 				const title = post.title || 'Untitled Post';
+				const { markdown, unsupported } = ghostPostToMarkdown({ ...post, title });
+				const parsed = splitFrontmatter(content);
 
-				if (parsed) {
-					// Rebuild: frontmatter + title heading + converted body from Ghost
-					content = joinFrontmatter(parsed.raw, `\n# ${title}\n\n${bodyMarkdown}`);
-				} else {
-					// No frontmatter block (shouldn't happen after upsert, but be safe)
-					content = `# ${title}\n\n${bodyMarkdown}`;
-				}
+				// Rebuild: frontmatter + title heading + converted body from Ghost
+				// (no frontmatter block shouldn't happen after upsert, but be safe)
+				content = parsed ? joinFrontmatter(parsed.raw, `\n${markdown}`) : markdown;
 
 				await this.app.vault.modify(file, content);
+				noticeUnsupported(file.path, unsupported);
 
 				// Move to sync folder if necessary
 				await this.ensureInSyncFolder(file);

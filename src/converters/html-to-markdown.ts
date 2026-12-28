@@ -1,8 +1,10 @@
 /**
  * Convert Ghost HTML to Obsidian Markdown
  *
- * Handles the common HTML elements Ghost produces so content
- * imported from Ghost is readable and editable in Obsidian.
+ * Fallback only, for posts written in Ghost's legacy editor (mobiledoc):
+ * they have no Lexical, only rendered HTML. Every other post is converted
+ * from Lexical by lexical-to-markdown.ts. Use ghostPostToMarkdown() there,
+ * never this function directly.
  */
 
 /**

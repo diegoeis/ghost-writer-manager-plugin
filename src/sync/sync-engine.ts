@@ -4,7 +4,7 @@ import { GhostWriterSettings, GhostPost, GhostPostStatus, PostSyncState } from '
 import { parseGhostMetadata, extractContent, updateFrontmatterWithGhostId, updateFrontmatterWithGhostUrl, upsertFrontmatterKeys, upsertGhostMetadata, ghostPostFields, splitFrontmatter, joinFrontmatter } from '../frontmatter-parser';
 import { extractTitle, generateSlug, normalizePaywallMarker } from '../converters/markdown-to-html';
 import { markdownToLexical } from '../converters/markdown-to-lexical';
-import { lexicalToMarkdown } from '../converters/lexical-to-markdown';
+import { ghostPostToMarkdown } from '../converters/lexical-to-markdown';
 import { contentHash } from './content-fingerprint';
 import { syncFolderPath, isInSyncFolder } from './sync-folder';
 
@@ -54,6 +54,15 @@ export function ghostChangedSinceSync(post: GhostPost, state: PostSyncState | un
 	if (!state?.contentHash) return true;
 	if (state.updatedAt && post.updated_at === state.updatedAt) return false;
 	return ghostHash !== state.contentHash;
+}
+
+/**
+ * Tell the user which Ghost content the Markdown note cannot fully express.
+ */
+export function noticeUnsupported(path: string, unsupported: string[]): void {
+	if (unsupported.length === 0) return;
+	console.warn(`[Ghost Sync] ${path}: Markdown cannot fully express: ${unsupported.join(', ')}`);
+	new Notice(`Check the note: ${unsupported.join(', ')} from ghost could not be fully converted to Markdown. Syncing the note back would change them in ghost.`, 10000);
 }
 
 const isLive = (status: GhostPostStatus | undefined): boolean => status === 'published' || status === 'scheduled';
@@ -402,7 +411,7 @@ export class SyncEngine {
 	async pullFromGhost(file: TFile, post: GhostPost): Promise<void> {
 		const oldContent = await this.app.vault.read(file);
 		const backupPath = await this.backupNote(file, oldContent);
-		const { markdown, unsupported } = lexicalToMarkdown(post.title, post.lexical);
+		const { markdown, unsupported } = ghostPostToMarkdown(post);
 		const fields = ghostPostFields(post);
 
 		await this.app.vault.process(file, current => {
@@ -414,10 +423,7 @@ export class SyncEngine {
 
 		console.debug(`[Ghost Sync] Replaced ${file.path} with the Ghost version; old note saved to ${backupPath}`);
 		new Notice(`Replaced the note with the ghost version. Old version saved to: ${backupPath}`, 10000);
-		if (unsupported.length > 0) {
-			console.warn(`[Ghost Sync] ${file.path}: Markdown cannot fully express: ${unsupported.join(', ')}`);
-			new Notice(`Check the note: ${unsupported.join(', ')} from ghost could not be fully converted to Markdown. Syncing the note back would change them in ghost.`, 10000);
-		}
+		noticeUnsupported(file.path, unsupported);
 	}
 
 	/**

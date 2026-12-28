@@ -10,7 +10,12 @@
  * Ghost cards the plugin's Markdown cannot express (bookmark, gallery,
  * callout, HTML card, image caption...) are written as close as possible and
  * listed in `unsupported`, so the caller can warn the user.
+ *
+ * ghostPostToMarkdown() is the one entry point for Ghost → Markdown (import,
+ * link, overwrite Obsidian version).
  */
+
+import { htmlToMarkdown } from './html-to-markdown';
 
 interface LexicalJsonNode {
 	type?: string;
@@ -210,5 +215,22 @@ export function lexicalToMarkdown(title: string, lexical: string | null | undefi
 	return {
 		markdown: `# ${title}\n\n${body}${body ? '\n' : ''}`,
 		unsupported: writer.unsupported
+	};
+}
+
+/**
+ * Convert a Ghost post to a Markdown note body (title as the first H1).
+ *
+ * Reads the post's Lexical. Posts written in Ghost's legacy editor
+ * (mobiledoc) have no Lexical until someone edits them in Ghost, so their
+ * rendered HTML is converted instead; that conversion is listed in
+ * `unsupported` because it can lose structure.
+ */
+export function ghostPostToMarkdown(post: { title: string; lexical?: string | null; html?: string | null }): LexicalToMarkdownResult {
+	if (post.lexical) return lexicalToMarkdown(post.title, post.lexical);
+	const body = htmlToMarkdown(post.html ?? '').trim();
+	return {
+		markdown: `# ${post.title}\n\n${body}${body ? '\n' : ''}`,
+		unsupported: body ? ['content from the legacy ghost editor (converted from HTML)'] : []
 	};
 }
