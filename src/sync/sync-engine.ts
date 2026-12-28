@@ -6,6 +6,7 @@ import { extractTitle, generateSlug, normalizePaywallMarker } from '../converter
 import { markdownToLexical } from '../converters/markdown-to-lexical';
 import { lexicalToMarkdown } from '../converters/lexical-to-markdown';
 import { contentHash } from './content-fingerprint';
+import { syncFolderPath, isInSyncFolder } from './sync-folder';
 
 /** What the user picked in the conflict modal. */
 export type ConflictChoice = 'cancel' | 'overwrite-ghost' | 'overwrite-obsidian';
@@ -445,16 +446,16 @@ export class SyncEngine {
 		const conflicts: string[] = [];
 
 		try {
-			// Get all files in sync folder
-			const syncFolder = this.app.vault.getAbstractFileByPath(this.settings.syncFolder);
-			if (!syncFolder) {
+			// Get all files in sync folder ('' = the whole vault)
+			const folder = syncFolderPath(this.settings.syncFolder);
+			if (folder !== '' && !this.app.vault.getAbstractFileByPath(folder)) {
 				new Notice(`Sync folder not found: ${this.settings.syncFolder}`);
 				return results;
 			}
 
 			// Get all markdown files recursively
 			const files = this.app.vault.getMarkdownFiles().filter(file =>
-				file.path.startsWith(this.settings.syncFolder)
+				isInSyncFolder(file.path, folder)
 			);
 
 			if (files.length === 0) {
@@ -511,7 +512,7 @@ export class SyncEngine {
 	 */
 	shouldSyncFile(file: TFile): boolean {
 		// Must be in sync folder
-		if (!file.path.startsWith(this.settings.syncFolder)) {
+		if (!isInSyncFolder(file.path, syncFolderPath(this.settings.syncFolder))) {
 			return false;
 		}
 

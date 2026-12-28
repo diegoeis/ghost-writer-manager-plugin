@@ -1,4 +1,4 @@
-import { App, Plugin, PluginSettingTab, Setting, Notice, TFile, normalizePath, debounce, Modal, ButtonComponent } from 'obsidian';
+import { App, Plugin, PluginSettingTab, Setting, Notice, TFile, debounce, Modal, ButtonComponent } from 'obsidian';
 import { GhostWriterSettings, DEFAULT_SETTINGS, GhostPost } from './src/types';
 import { GhostAPIClient } from './src/ghost/api-client';
 import { generateNewPostTemplate, addGhostPropertiesToContent } from './src/templates';
@@ -10,6 +10,7 @@ import { SyncConflictModal } from './src/modals/sync-conflict-modal';
 import { updateFrontmatterWithGhostUrl, updateFrontmatterWithGhostId, upsertGhostMetadata, splitFrontmatter, joinFrontmatter, upsertFrontmatterKeys, ghostPostFields } from './src/frontmatter-parser';
 import { htmlToMarkdown } from './src/converters/html-to-markdown';
 import { paywallDecorationPlugin, paywallDeduplicateExtension } from './src/editor/paywall-decoration';
+import { syncFolderPath, isInSyncFolder, pathInSyncFolder } from './src/sync/sync-folder';
 
 // ⚠️ IMPORTANT: Set to false before production build/release
 // Development mode flag - enables auto-sync on file changes (2s debounce)
@@ -76,7 +77,7 @@ export default class GhostWriterManagerPlugin extends Plugin {
 		this.registerEvent(
 			this.app.vault.on('delete', (file) => {
 				if (!(file instanceof TFile)) return;
-				if (!file.path.startsWith(normalizePath(this.settings.syncFolder))) return;
+				if (!isInSyncFolder(file.path, syncFolderPath(this.settings.syncFolder))) return;
 				if (file.extension !== 'md') return;
 
 				void (async () => {
@@ -451,17 +452,12 @@ export default class GhostWriterManagerPlugin extends Plugin {
 	async createNewGhostPost(): Promise<void> {
 		try {
 			// Ensure sync folder exists
-			const syncFolderPath = normalizePath(this.settings.syncFolder);
-			const syncFolder = this.app.vault.getAbstractFileByPath(syncFolderPath);
-
-			if (!syncFolder) {
-				await this.app.vault.createFolder(syncFolderPath);
-			}
+			const folder = await this.ensureSyncFolder();
 
 			// Generate unique filename
 			const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
 			const fileName = `ghost-post-${timestamp}.md`;
-			const filePath = normalizePath(`${syncFolderPath}/${fileName}`);
+			const filePath = pathInSyncFolder(folder, fileName);
 
 			// Generate content with Ghost properties
 			const content = generateNewPostTemplate(this.settings);
@@ -509,10 +505,7 @@ export default class GhostWriterManagerPlugin extends Plugin {
 			const prefix = this.settings.yamlPrefix;
 
 			// Ensure sync folder exists
-			const syncFolderPath = normalizePath(this.settings.syncFolder);
-			if (!this.app.vault.getAbstractFileByPath(syncFolderPath)) {
-				await this.app.vault.createFolder(syncFolderPath);
-			}
+			const folder = await this.ensureSyncFolder();
 
 			// Build YAML frontmatter from Ghost post data
 			const tags = (post.tags ?? []).map(t => t.name);
@@ -537,7 +530,7 @@ export default class GhostWriterManagerPlugin extends Plugin {
 			// Use the post title as the note title/filename
 			const title = post.title || 'Untitled Post';
 			const safeFileName = title.replace(/[\\/:*?"<>|]/g, '-').trim();
-			const filePath = normalizePath(`${syncFolderPath}/${safeFileName}.md`);
+			const filePath = pathInSyncFolder(folder, `${safeFileName}.md`);
 
 			// Convert Ghost HTML content to Markdown for the note body
 			const bodyMarkdown = htmlToMarkdown(post.html ?? '');
@@ -547,7 +540,7 @@ export default class GhostWriterManagerPlugin extends Plugin {
 			let finalPath = filePath;
 			if (this.app.vault.getAbstractFileByPath(filePath)) {
 				const ts = Date.now();
-				finalPath = normalizePath(`${syncFolderPath}/${safeFileName}-${ts}.md`);
+				finalPath = pathInSyncFolder(folder, `${safeFileName}-${ts}.md`);
 			}
 
 			const file = await this.app.vault.create(finalPath, content);
@@ -644,7 +637,7 @@ export default class GhostWriterManagerPlugin extends Plugin {
 				const movedFile = await this.ensureInSyncFolder(file);
 
 				// Sync the note to Ghost (overwrites Ghost post): the user already chose Obsidian as the source
-				await this.syncEngine.syncFileToGhost(movedFile ?? file, { onConflict: () => Promise.resolve('overwrite-ghost') });
+				await this.syncEngine.syncFileToGhost(movedFile, { onConflict: () => Promise.resolve('overwrite-ghost') });
 
 				new Notice(`Linked and synced note to Ghost: "${file.basename}"`);
 			}
@@ -655,25 +648,36 @@ export default class GhostWriterManagerPlugin extends Plugin {
 	}
 
 	/**
-	 * Ensure a file is inside the configured sync folder.
-	 * Moves it there if it isn't. Returns the (possibly moved) TFile.
+	 * Create the sync folder if it does not exist. Returns its vault path
+	 * ('' = the vault root, which always exists).
 	 */
-	private async ensureInSyncFolder(file: TFile): Promise<TFile | null> {
-		const syncFolderPath = normalizePath(this.settings.syncFolder);
-		const currentFolder = file.parent?.path ?? '';
+	private async ensureSyncFolder(): Promise<string> {
+		const folder = syncFolderPath(this.settings.syncFolder);
+		if (folder !== '' && !this.app.vault.getAbstractFileByPath(folder)) {
+			await this.app.vault.createFolder(folder);
+		}
+		return folder;
+	}
 
-		if (currentFolder === syncFolderPath) {
-			return null; // Already in the right place
+	/**
+	 * Ensure a file is inside the configured sync folder (at any depth).
+	 * Moves it to the top of the sync folder if it isn't. Returns the file.
+	 */
+	private async ensureInSyncFolder(file: TFile): Promise<TFile> {
+		if (isInSyncFolder(file.path, syncFolderPath(this.settings.syncFolder))) {
+			return file; // Already in the right place
 		}
 
-		if (!this.app.vault.getAbstractFileByPath(syncFolderPath)) {
-			await this.app.vault.createFolder(syncFolderPath);
-		}
-
-		const newPath = normalizePath(`${syncFolderPath}/${file.name}`);
+		const folder = await this.ensureSyncFolder();
+		const newPath = pathInSyncFolder(folder, file.name);
 		await this.app.fileManager.renameFile(file, newPath);
 
-		return this.app.vault.getFileByPath(newPath);
+		const movedFile = this.app.vault.getFileByPath(newPath);
+		if (!movedFile) {
+			throw new Error('Failed to move file to sync folder.');
+		}
+		new Notice(`Moved note to sync folder: ${folder}`);
+		return movedFile;
 	}
 
 	async syncCurrentNote(file: TFile | null): Promise<void> {
@@ -715,23 +719,12 @@ export default class GhostWriterManagerPlugin extends Plugin {
 		}
 
 		// Check if file is in sync folder — move it if needed
-		const syncFolderPath = normalizePath(this.settings.syncFolder);
-		const currentFolder = file.parent?.path ?? '';
-
-		let targetFile = file;
-		if (currentFolder !== syncFolderPath) {
-			new Notice(`Moving note to sync folder: ${this.settings.syncFolder}`);
-			if (!this.app.vault.getAbstractFileByPath(syncFolderPath)) {
-				await this.app.vault.createFolder(syncFolderPath);
-			}
-			const newPath = normalizePath(`${syncFolderPath}/${file.name}`);
-			await this.app.fileManager.renameFile(file, newPath);
-			const movedFile = this.app.vault.getFileByPath(newPath);
-			if (!movedFile) {
-				new Notice('Failed to move file to sync folder.');
-				return;
-			}
-			targetFile = movedFile;
+		let targetFile: TFile;
+		try {
+			targetFile = await this.ensureInSyncFolder(file);
+		} catch (error) {
+			new Notice((error as Error).message);
+			return;
 		}
 
 		// Run sync with user feedback. If the post changed in Ghost, ask which version wins.
@@ -770,22 +763,7 @@ export default class GhostWriterManagerPlugin extends Plugin {
 			new Notice('Ghost properties added! This note will now sync with ghost.');
 
 			// Move file to sync folder if not already there
-			const syncFolderPath = normalizePath(this.settings.syncFolder);
-			const currentFolder = file.parent?.path || '';
-
-			if (currentFolder !== syncFolderPath) {
-				// Ensure sync folder exists
-				const syncFolder = this.app.vault.getAbstractFileByPath(syncFolderPath);
-				if (!syncFolder) {
-					await this.app.vault.createFolder(syncFolderPath);
-				}
-
-				// Move file
-				const newPath = normalizePath(`${syncFolderPath}/${file.name}`);
-				await this.app.fileManager.renameFile(file, newPath);
-
-				new Notice(`File moved to sync folder: ${this.settings.syncFolder}`);
-			}
+			await this.ensureInSyncFolder(file);
 		} catch (error) {
 			console.error('Error adding Ghost properties:', error);
 			new Notice(`Failed to add Ghost properties: ${(error as Error).message}`);
@@ -1032,7 +1010,7 @@ class GhostWriterSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName('Sync folder')
-			.setDesc('Folder in your vault where ghost posts will be stored')
+			.setDesc('Folder in your vault where ghost posts are stored, subfolders included. Leave empty or use / for the whole vault.')
 			.addText(text => text
 				.setPlaceholder('Ghost posts')
 				.setValue(this.plugin.settings.syncFolder)
